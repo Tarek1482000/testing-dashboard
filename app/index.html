@@ -104,14 +104,20 @@
   <section id="integrations" hidden>
    <div class="insights integrations">
     <section class="card inset">
-     <h2>Jira Cloud</h2><p class="muted">Preview up to 50 recent issues and import the ones you select. Your API token is used only for this request.</p>
-     <form id="jira-form">
+     <h2>Jira Cloud</h2><p class="muted">Connect a Jira account for this product, then preview and import selected issues. The connection uses read-only operations.</p>
+     <p id="jira-connection-status" class="muted" role="status"></p>
+     <form id="jira-form" hidden>
       <label>Site URL<input name="site" type="url" placeholder="https://team.atlassian.net" required></label>
       <div class="two-fields"><label>Project key<input name="project" placeholder="QA" maxlength="25" required></label><label>Jira email<input name="email" type="email" required></label></div>
       <label>Jira API token<input name="token" type="password" autocomplete="off" required></label>
-      <button class="secondary" id="jira-preview">Preview issues</button>
-      <fieldset id="jira-results" hidden><legend>Choose issues to import</legend><div id="jira-issues"></div><button class="primary" type="button" id="jira-import">Import selected</button></fieldset>
+      <button class="primary" id="jira-connect">Connect Jira</button>
      </form>
+     <div class="actions" id="jira-connected-actions" hidden>
+      <button type="button" class="secondary" id="jira-preview">Preview issues</button>
+      <button type="button" class="secondary" id="jira-reconnect">Change account</button>
+      <button type="button" class="secondary" id="jira-disconnect">Disconnect</button>
+     </div>
+     <fieldset id="jira-results" hidden><legend>Choose issues to import</legend><div id="jira-issues"></div><button class="primary" type="button" id="jira-import">Import selected</button></fieldset>
      <p class="muted" id="jira-boundary"></p>
     </section>
     <section class="card inset">

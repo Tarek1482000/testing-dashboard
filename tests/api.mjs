@@ -6,7 +6,7 @@ const bundle=await readFile('dist/server/index.js','utf8');
 const {default:worker}=await import('data:text/javascript;base64,'+Buffer.from(bundle).toString('base64'));
 const sqlite=new DatabaseSync(':memory:');
 sqlite.exec('PRAGMA foreign_keys=ON;');
-for(const name of ['0000_release_desk','0001_product_knowledge'])sqlite.exec(await readFile('drizzle/'+name+'.sql','utf8'));
+for(const name of ['0000_release_desk','0001_product_knowledge','0002_sessions_jira'])sqlite.exec(await readFile('drizzle/'+name+'.sql','utf8'));
 const DB={
   prepare(query) {
     return {bind(...args) {
@@ -26,12 +26,14 @@ const DB={
 };
 const owner={id:'owner',email:'owner@example.invalid'},member={id:'member',email:'member@example.invalid'}, outsider={id:'outsider',email:'outsider@example.invalid'};
 const origin='https://release.example.invalid';
-let passes=0;
+let passes=0, lastResponse;
+const env={DB,RELEASE_DESK_DATA_KEY:Buffer.alloc(32,7).toString('base64')};
 async function hit(path,options={}){
  const {method='GET',data,user=owner,status=200,csrf=false,headers:extra={}}=options;
  const headers=new Headers({Origin:csrf?'https://another.example.invalid':origin,'Content-Type':'application/json',...extra});
  if(user){headers.set('oai-authenticated-user-id',user.id);headers.set('oai-authenticated-user-email',user.email);}
- const response=await worker.fetch(new Request(origin+path,{method,headers,body:data===undefined?undefined:JSON.stringify(data)}),{DB});
+ const response=await worker.fetch(new Request(origin+path,{method,headers,body:data===undefined?undefined:JSON.stringify(data)}),env);
+ lastResponse=response;
  const result=await response.json();
  assert.equal(response.status,status,path+' '+JSON.stringify(result));
  passes++;
@@ -79,9 +81,9 @@ assert.equal((await hit('/mcp',{method:'POST',user:outsider,data:call})).result.
 const ai=JSON.parse((await hit('/mcp',{method:'POST',user:member,data:call})).result.content[0].text);
 assert.equal(ai.records.length,2);
 assert.equal(ai.records.some(item=>Object.hasOwn(item,'notes')),false);
-await hit(p+'/jira/preview',{method:'POST',data:{site:'https://atlassian.net.example.invalid',project:'QA'},status:400});
-await hit(p+'/jira/preview',{method:'POST',data:{site:'https://a.atlassian.net:123',project:'QA'},status:400});
-await hit(p+'/jira/preview',{method:'POST',data:{site:'https://a.atlassian.net',project:'QA'},status:400});
+await hit(p+'/jira/connection',{method:'POST',data:{site:'https://atlassian.net.example.invalid',project:'QA'},status:400});
+await hit(p+'/jira/connection',{method:'POST',data:{site:'https://a.atlassian.net:123',project:'QA'},status:400});
+await hit(p+'/jira/connection',{method:'POST',data:{site:'https://a.atlassian.net',project:'QA'},status:400});
 const realFetch=globalThis.fetch;
 try{
  globalThis.fetch=async()=>new Response('',{status:401});
@@ -157,4 +159,54 @@ await hit(k+'/request',{method:'POST',data:{},status:409});
 await hit(k+'/policy',{method:'PUT',data:{interval:true,onFeature:false}});
 sqlite.prepare('UPDATE desk_knowledge_policy SET last_sync_at=? WHERE product_id=?').run('2020-01-01T00:00:00.000Z',p1.id);
 assert.equal((await hit(k)).policy.due,true);
+const jiraRoute=p+'/jira/connection',otherJira='/api/products/'+p2.id+'/jira/connection';
+try {
+  const sent=[];
+  globalThis.fetch=async(url,options)=>{
+    sent.push({url,options});
+    if(url.includes('grant_type=refresh_token')){
+      const input=JSON.parse(options.body);
+      if(input.refresh_token==='revoked')return Response.json({error:'invalid_grant'},{status:400});
+      return Response.json({refresh_token:input.refresh_token+'-rotated',expires_in:3600,user:{id:'email-login',email:member.email,email_confirmed_at:'2026-01-01'}});
+    }
+    if(url.includes('/rest/api/3/search/jql'))return Response.json({issues:[]});
+    throw Error('Unexpected test request '+url);
+  };
+  await hit('/api/session',{method:'POST',data:{refresh_token:'fixture-refresh'},csrf:true,status:403});
+  await hit('/api/session',{method:'POST',data:{refresh_token:'revoked'},status:401});
+  const login=await hit('/api/session',{method:'POST',data:{refresh_token:'fixture-refresh'}});
+  const sessionHeader=lastResponse.headers.get('set-cookie');
+  assert.match(sessionHeader,/__Host-release_desk_session=.*; Secure; HttpOnly; SameSite=Lax/);
+  assert.equal(login.user.email,member.email);
+  assert.equal(login.user.remembered,true);
+  assert.equal(sessionHeader.includes('fixture-refresh'),false);
+  assert.equal(sqlite.prepare('SELECT sealed_refresh FROM desk_browser_sessions').get().sealed_refresh.includes('fixture-refresh'),false);
+  const cookie={Cookie:sessionHeader.split(';')[0]};
+  assert.equal((await hit('/api/session',{headers:cookie})).user.email,member.email);
+  assert.equal((await hit('/api/workspaces',{headers:cookie})).length,0);
+  sqlite.exec('UPDATE desk_browser_sessions SET refresh_after=0');
+  await hit('/api/session',{headers:cookie});
+  assert(sent.some(request=>request.options.body?.includes('fixture-refresh-rotated')));
+  await hit('/api/session',{method:'DELETE',data:{},headers:cookie});
+  assert.match(lastResponse.headers.get('set-cookie'),/Max-Age=0/);
+  await hit('/api/workspaces',{headers:cookie,status:401});
+  const empty=await hit(jiraRoute);
+  assert.equal(empty.connection,null);
+  await hit(base+'/members',{method:'POST',data:{email:member.email}});
+  await hit(jiraRoute,{user:member,status:403});
+  const connect={site:'https://a.atlassian.net',project:'QA',email:owner.email,token:'first-fixture-jira-token'};
+  const saved=await hit(jiraRoute,{method:'POST',data:connect});
+  assert.equal(saved.connection.project,'QA');
+  assert.equal(JSON.stringify(saved).includes(connect.token),false);
+  assert.equal(sqlite.prepare('SELECT sealed_token FROM desk_jira_connections').get().sealed_token.includes(connect.token),false);
+  assert.equal((await hit(otherJira)).connection,null);
+  await hit(otherJira,{method:'POST',data:{...connect,site:'https://b.atlassian.net',project:'MB',email:outsider.email,token:'second-fixture-jira-token'}});
+  await hit(p+'/jira/preview',{method:'POST',data:{}});
+  const request=sent.at(-1);
+  assert.equal(request.url,'https://a.atlassian.net/rest/api/3/search/jql');
+  assert.equal(atob(request.options.headers.Authorization.slice(6)),owner.email+':'+connect.token);
+  await hit(jiraRoute,{method:'DELETE',data:{}});
+  await hit(p+'/jira/preview',{method:'POST',data:{},status:409});
+  assert.equal((await hit(otherJira)).connection.project,'MB');
+}finally {globalThis.fetch=realFetch;}
 console.log('PASS '+passes+' HTTP cases and associated assertions');

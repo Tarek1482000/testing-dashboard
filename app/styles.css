@@ -16,3 +16,4 @@ dialog{background:var(--paper);border:1px solid var(--line);border-radius:14px;p
 .check-row{display:flex;gap:9px;align-items:center}
 .check-row input{width:auto;flex:none}
 #knowledge-form textarea[name=content]{font-family:ui-monospace,monospace;font-size:.875rem;line-height:1.65}
+#jira-results{border:1px solid var(--line);border-radius:8px;margin:16px 0;padding:12px;min-width:0}

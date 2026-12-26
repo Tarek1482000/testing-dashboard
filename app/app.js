@@ -30,7 +30,14 @@ function path(...parts){return '/api/'+parts.map(encodeURIComponent).join('/');}
 async function req(url,method='GET',data) {
  const response=await fetch(url,{method,headers:{...(data?{'Content-Type':'application/json'}:{}),...(accessToken?{Authorization:'Bearer '+accessToken}:{})},body:data?JSON.stringify(data):undefined,signal:AbortSignal.timeout(18000)});
  const result=await response.json().catch(()=>({}));
- if(!response.ok)throw new Error(result.error||'The workspace request failed. Try again.');
+ if(!response.ok){
+   if(response.status===401&&state.user?.remembered&&url!=='/api/session'){
+     local('continue','');
+     showGate(null);
+     authNotice('Your session expired. Sign in again to continue.');
+   }
+   throw new Error(result.error||'The workspace request failed. Try again.');
+ }
  return result;
 }
 async function auth(pathname,data,method='POST',token='') {
@@ -78,10 +85,13 @@ async function completeGoogle(code){
    throw new Error('This Google sign-in attempt is no longer active. Start again in this tab.');
  }
  const result=await auth('token?grant_type=pkce',{auth_code:code,code_verifier:attempt.verifier});
- if(!result.access_token)throw new Error('Google sign-in did not return a session. Try again.');
- accessToken=result.access_token;
- try{await enter((await req('/api/session')).user);}
- catch(e){accessToken='';throw e;}
+ await rememberSignIn(result);
+}
+async function rememberSignIn(result){
+ if(!result.refresh_token)throw new Error('No sign-in session was returned. Try again.');
+ accessToken='';
+ const {user}=await req('/api/session','POST',{refresh_token:result.refresh_token});
+ await enter(user);
 }
 async function refreshGoogleStatus(control,hint){
  try{
@@ -177,9 +187,7 @@ authForm.onsubmit=event=>{
      swapAuth('email');authNotice('Password updated. Sign in with your new password.');
    }else{
      const result=await auth('token?grant_type=password',{email,password});
-     if(!result.access_token)throw new Error('No sign-in session was returned.');
-     accessToken=result.access_token;
-     await enter((await req('/api/session')).user);
+     await rememberSignIn(result);
    }
    $('auth-password').value='';
  },e=>{
@@ -213,7 +221,7 @@ function tag(value){
 async function enter(user){
  if(!user)throw new Error('Open a verified sign-in session first.');
  $('gate').hidden=true;$('shell').hidden=false;
- state.user=user;local('continue',accessToken?'':'yes');$('account').textContent=user.email;
+ state.user=user;local('continue',user.remembered?'':'yes');$('account').textContent=user.email;
  await loadWorkspaces();
 }
 async function loadWorkspaces(preferred){
@@ -253,6 +261,7 @@ async function chooseProduct(id){
  }catch(e){if(state.load===generation)notice(err(e),true);}
  finally{if(state.load===generation){state.loading=false;render();}}
  if(state.load===generation&&id&&state.view==='Product Knowledge')await loadKnowledge().catch(e=>notice(err(e),true));
+ if(state.load===generation&&id&&state.view==='Integrations')await loadJiraConnection().catch(e=>notice(err(e),true));
 }
 async function refreshRecords(){
  if(!state.product||state.loading)return;
@@ -267,6 +276,7 @@ function navigate(view,filter=''){
  $('priority-filter').value='';
  render();
  if(view==='Product Knowledge')loadKnowledge().catch(e=>notice(err(e),true));
+ if(view==='Integrations')loadJiraConnection().catch(e=>notice(err(e),true));
  if(view==='Team')loadMembers().catch(e=>notice(err(e),true));
  if(view==='Portfolio')loadPortfolio().catch(e=>notice(err(e),true));
 }
@@ -301,7 +311,7 @@ function render(){
  $('team-form').hidden=!isOwner();
  $('team-copy').textContent=isOwner()?'Grant access to this workspace by verified email. If the Site itself is private, grant the teammate Site access too.':'The workspace owner manages members.';
  if(state.view==='Portfolio')renderPortfolio();
- $('jira-form').hidden=!isOwner();
+ renderJiraConnection();
  $('jira-boundary').textContent=isOwner()?'Read-only Jira connection. Import adds new records and leaves existing records unchanged.':'Only the workspace owner can import Jira issues.';
  if(ready){
    renderOverview();
@@ -455,11 +465,12 @@ $('status-filter').onchange=renderRows;
 $('priority-filter').onchange=renderRows;
 options($('priority-filter'),priorities,'All priorities');
 options($('status-filter'),[],'All statuses');
-$('sign-out').onclick=()=>{
+$('sign-out').onclick=()=>busy($('sign-out'),async()=>{
+ await req('/api/session','DELETE',{});
  local('continue','');
- if(accessToken){location.reload();return;}
+ if(state.user?.remembered||accessToken){location.reload();return;}
  location.assign('/signout-with-chatgpt?returnTo=%2F');
-};
+});
 
 function download(name,data,type){
  const url=URL.createObjectURL(new Blob([data],{type}));
@@ -512,49 +523,87 @@ $('ai-export').onclick=()=>{
  download('release-desk-ai-review.json',JSON.stringify(text,null,2),'application/json');
 };
 
-function invalidateJira(){
+function clearJiraPreview(){
  state.jiraReady=false;
- jiraForm.reset();$('jira-issues').replaceChildren();$('jira-results').hidden=true;
+ $('jira-issues').replaceChildren();
+ $('jira-results').hidden=true;
 }
-function jiraInput(){return Object.fromEntries(new FormData(jiraForm));}
-function setJiraDefaults(){
- if(!jiraForm.elements.site.value)jiraForm.elements.site.value=product()?.jira_site||'';
- if(!jiraForm.elements.project.value)jiraForm.elements.project.value=product()?.jira_project||'';
+function invalidateJira(){
+ state.jiraConnection=null;state.jiraLoaded=false;state.jiraEditing=false;
+ jiraForm.reset();clearJiraPreview();
 }
-jiraForm.addEventListener('focusin',setJiraDefaults);
-jiraForm.addEventListener('input',e=>{
- if(e.target.matches('input[type=checkbox]'))return;
- state.jiraReady=false;$('jira-results').hidden=true;
-});
+function renderJiraConnection(){
+ const connected=state.jiraConnection;
+ $('jira-form').hidden=!isOwner()||!state.jiraLoaded||(Boolean(connected)&&!state.jiraEditing);
+ $('jira-connected-actions').hidden=!isOwner()||!state.jiraLoaded||!connected||state.jiraEditing;
+ $('jira-connection-status').textContent=!isOwner()?'':!state.jiraLoaded?'Checking this product’s connection…':connected?
+   'Connected as '+connected.email+' · '+connected.project+' · '+connected.site:'This product is not connected.';
+}
+async function loadJiraConnection(){
+ if(!state.product||!isOwner()){renderJiraConnection();return;}
+ const id=state.product;
+ const data=await req(path('products',id,'jira','connection'));
+ if(state.product!==id)return;
+ state.jiraConnection=data.connection;state.jiraLoaded=true;state.jiraEditing=false;
+ if(data.connection){
+   for(const name of ['site','project','email'])jiraForm.elements[name].value=data.connection[name]||'';
+ }else{
+   jiraForm.elements.site.value=product()?.jira_site||'';jiraForm.elements.project.value=product()?.jira_project||'';
+ }
+ renderJiraConnection();
+}
 jiraForm.onsubmit=event=>{
  event.preventDefault();
- busy($('jira-preview'),async()=>{
-   const productId=state.product,data=jiraInput();
-   const {issues}=await req(path('products',productId,'jira','preview'),'POST',data);
-   if(productId!==state.product)return;
-   $('jira-issues').replaceChildren(...issues.map(issue=>{
-     const label=el('label',undefined,'jira-option'),input=el('input');
-     input.type='checkbox';input.value=issue.key;input.checked=true;
-     label.append(input,el('span',issue.key+' · '+issue.title+' ('+issue.status+')'));return label;
-   }));
-   state.jiraReady=issues.length>0;
-   $('jira-results').hidden=!state.jiraReady;
-   if(!issues.length){jiraForm.elements.token.value='';notice('No Jira issues were returned.');}
+ busy($('jira-connect'),async()=>{
+   const id=state.product,data=Object.fromEntries(new FormData(jiraForm));
+   try {
+     const {connection}=await req(path('products',id,'jira','connection'),'POST',data);
+     if(id!==state.product)return;
+     state.jiraConnection=connection;state.jiraEditing=false;clearJiraPreview();renderJiraConnection();
+     notice('Jira connected for this product.');
+   } finally {
+     if(id===state.product)jiraForm.elements.token.value='';
+   }
  });
 };
+$('jira-reconnect').onclick=()=>{
+ state.jiraEditing=true;
+ clearJiraPreview();renderJiraConnection();
+ jiraForm.elements.site.focus();
+};
+$('jira-disconnect').onclick=()=>busy($('jira-disconnect'),async()=>{
+ if(!confirm('Disconnect Jira for this product? Imported issues will stay in Release Desk.'))return;
+ const id=state.product;
+ await req(path('products',id,'jira','connection'),'DELETE',{});
+ if(id!==state.product)return;
+ state.jiraConnection=null;state.jiraEditing=false;
+ jiraForm.reset();clearJiraPreview();renderJiraConnection();
+ notice('Jira disconnected for this product.');
+});
+$('jira-preview').onclick=()=>busy($('jira-preview'),async()=>{
+ const productId=state.product;clearJiraPreview();
+ const {issues}=await req(path('products',productId,'jira','preview'),'POST',{});
+ if(productId!==state.product)return;
+ $('jira-issues').replaceChildren(...issues.map(issue=>{
+   const label=el('label',undefined,'jira-option'),input=el('input');
+   input.type='checkbox';input.value=issue.key;input.checked=true;
+   label.append(input,el('span',issue.key+' · '+issue.title+' ('+issue.status+')'));return label;
+ }));
+ state.jiraReady=issues.length>0;
+ $('jira-results').hidden=!state.jiraReady;
+ if(!issues.length)notice('No Jira issues were returned.');
+});
 $('jira-import').onclick=()=>{
  if(!state.jiraReady)return;
- if(!jiraForm.reportValidity())return;
  const keys=[...$('jira-issues').querySelectorAll('input:checked')].map(x=>x.value);
  if(!keys.length){notice('Select at least one issue.',true);return;}
  busy($('jira-import'),async()=>{
    const id=state.product;
-   const data=jiraInput();data.keys=keys;
-   try {
-     const {created}=await req(path('products',id,'jira','import'),'POST',data);
-     notice(created+' new issue'+(created===1?'':'s')+' imported. Existing records stayed unchanged.');
-     if(id===state.product){invalidateJira();await refreshRecords();}
-   }finally{jiraForm.elements.token.value='';state.jiraReady=false;$('jira-results').hidden=true;}
+   const {created}=await req(path('products',id,'jira','import'),'POST',{keys});
+   if(id!==state.product)return;
+   clearJiraPreview();
+   notice(created+' new issue'+(created===1?'':'s')+' imported. Existing records stayed unchanged.');
+   await refreshRecords();
  });
 };
 async function loadMembers(){
@@ -625,7 +674,7 @@ setInterval(()=>{
      }
      return;
    }
-   if(user&&local('continue'))await enter(user);
+   if(user&&(user.remembered||local('continue')))await enter(user);
  }catch(e){showGate(null);authNotice(err(e),true);}
 })();
 

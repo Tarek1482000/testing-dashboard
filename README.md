@@ -4,7 +4,7 @@ Product operations for workspaces with multiple products. Track issues, releases
 
 ## Sign-in and sharing
 
-- Use verified ChatGPT sign-in to enter the private Site without a new verification email.
+- Use verified ChatGPT sign-in to enter the private Site without a new verification email. Google and password sign-ins keep a secure browser session for up to 30 days and renew provider credentials server-side while the session is valid.
 - The legacy email/password path supports showing and hiding a password, signup, verification resend, and password recovery. Password email delivery depends on the Supabase mail configuration. Set both the Supabase Auth Site URL and an allowed redirect to the deployed Release Desk URL. The app always requests that production URL. Existing emails keep their original destination. Working email delivery also depends on the sender configuration.
 - Grant teammate access at both levels. The Site owner grants access to the private Site, then the workspace owner grants the teammate's verified email access in **Team**.
 - No company data, account email, private key, or Jira credential is included in this repository.
@@ -25,7 +25,7 @@ Product operations for workspaces with multiple products. Track issues, releases
 
 ## Integrations
 
-- Jira Cloud uses a short, authenticated read request. An owner previews the most recent issues before importing selected rows. Tokens are sent to the entered Atlassian Cloud site during the request and are not persisted. Existing imports are deduplicated. The app never writes to Jira.
+- Jira Cloud uses a short, authenticated read request. An owner previews the most recent issues before importing selected rows. The workspace owner can save or disconnect an independent Jira account for each product. Tokens are encrypted on the server and used only for requests to the saved Atlassian Cloud origin. Existing imports are deduplicated. The app never writes to Jira.
 - Sites MCP exposes `list_products` and `get_release_overview` to authorized callers. The Site's private plugin supports ChatGPT and Codex when enabled. The JSON export can also be reviewed in other AI tools. It omits notes, attachment links, and email fields, but ticket titles and references can still be sensitive.
 - A sender domain or address needs to be verified with a mail provider before enabling real transactional mail. Provider accounts and SMTP credentials are managed separately from the Site source.
 
@@ -42,6 +42,6 @@ Run `node scripts/build.mjs` and `node --no-warnings tests/api.mjs`. The second 
 
 ### Configure and build a public source checkout
 
-Set `RELEASE_DESK_PUBLIC_KEY` to a Supabase publishable key, `RELEASE_DESK_SUPABASE_URL` to the Supabase HTTPS origin, and `RELEASE_DESK_SITE_URL` to the Release Desk HTTPS origin. The optional `RELEASE_DESK_ALTERNATE_SITE_URL` lets an operator prepare a second approved sign-in return origin during a domain migration. Add any needed private-hosting manifest locally and keep it out of source releases.
+Set `RELEASE_DESK_PUBLIC_KEY` to a Supabase publishable key, `RELEASE_DESK_SUPABASE_URL` to the Supabase HTTPS origin, and `RELEASE_DESK_SITE_URL` to the Release Desk HTTPS origin. The optional `RELEASE_DESK_ALTERNATE_SITE_URL` lets an operator prepare a second approved sign-in return origin during a domain migration. Add any needed private-hosting manifest locally and keep it out of source releases. Set the server runtime secret `RELEASE_DESK_DATA_KEY` to a securely generated base64-encoded 32-byte key before enabling remembered sessions and saved Jira connections. This key is never part of the build or public source.
 
 Run `node scripts/build.mjs` followed by `node --no-warnings tests/api.mjs`. The test runner uses synthetic data and mocks external authentication and Jira. Update `VERSION` for each shipped source release. GitHub Actions runs these checks with fixture configuration and publishes the versioned source archive only after the checks pass.

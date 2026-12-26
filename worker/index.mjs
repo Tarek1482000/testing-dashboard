@@ -24,7 +24,101 @@ const verifiedSiteUser = request => {
   const email = emailOf(request.headers.get('oai-authenticated-user-email'));
   return id && validEmail(email) ? {id:'site:'+id,email} : null;
 };
-async function identity(request) {
+const rememberedCookie='__Host-release_desk_session';
+const sessionLifetime=30*24*60*60;
+const refreshURL='__SUPABASE_URL__/auth/v1/token?grant_type=refresh_token';
+const encoder=new TextEncoder();
+const decoder=new TextDecoder();
+function bytesToBase64(bytes){return btoa(String.fromCharCode(...bytes));}
+function base64ToBytes(value){return Uint8Array.from(atob(value),char=>char.charCodeAt(0));}
+async function cipherKey(env){
+  const value=env.RELEASE_DESK_DATA_KEY;
+  if(typeof value!=='string'||!(/^[A-Za-z0-9+/]{43}=$/.test(value)))fail('Secure storage is unavailable.',503);
+  return crypto.subtle.importKey('raw',base64ToBytes(value),'AES-GCM',false,['encrypt','decrypt']);
+}
+async function seal(env,value,context){
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:encoder.encode(context)},await cipherKey(env),encoder.encode(value));
+  return bytesToBase64(iv)+'.'+bytesToBase64(new Uint8Array(encrypted));
+}
+async function openSealed(env,value,context){
+  const [iv,encrypted]=value.split('.');
+  const clear=await crypto.subtle.decrypt({name:'AES-GCM',iv:base64ToBytes(iv),additionalData:encoder.encode(context)},await cipherKey(env),base64ToBytes(encrypted));
+  return decoder.decode(clear);
+}
+function sessionID(request){
+  const value=(request.headers.get('cookie')||'').split(';').map(x=>x.trim()).find(x=>x.startsWith(rememberedCookie+'='))?.split('=')[1];
+  return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value||'')?value:'';
+}
+async function sessionLookupID(id){
+  return bytesToBase64(new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(id))));
+}
+function sessionCookie(response,id,maxAge){
+  response.headers.append('Set-Cookie',rememberedCookie+'='+id+'; Path=/; Max-Age='+maxAge+'; Secure; HttpOnly; SameSite=Lax');
+  return response;
+}
+async function exchangeRefresh(token){
+  const response=await fetch(refreshURL,{
+    method:'POST',redirect:'error',signal:AbortSignal.timeout(8000),
+    headers:{apikey:assets.supabaseKey,'Content-Type':'application/json'},body:JSON.stringify({refresh_token:token})
+  });
+  if(response.status===400||response.status===401||response.status===403)return null;
+  if(!response.ok)fail('Sign-in is temporarily unavailable. Try again.',503);
+  const data=await response.json();
+  const email=emailOf(data.user?.email),next=str(data.refresh_token,4096);
+  const subject=str(data.user?.id,100);
+  if(!validEmail(email)||!subject||!data.user?.email_confirmed_at||!next)return null;
+  const seconds=Math.min(3600,Math.max(15,Number(data.expires_in)||3600));
+  return {email,subject,next,refreshAfter:Math.floor(Date.now()/1000)+Math.max(5,seconds-60)};
+}
+function rememberedUser(platform,row){
+  return {id:platform?.email===row.email?platform.id:'email:'+row.subject,email:row.email,remembered:true};
+}
+async function startSession(env,request,platform,input) {
+  const refresh=str(input.refresh_token,4096);
+  if(!refresh)fail('Sign in again to start a session.',400);
+  await cipherKey(env);
+  const result=await exchangeRefresh(refresh);
+  if(!result)fail('Sign-in expired. Start again.',401);
+  const id=uid(),lookup=await sessionLookupID(id),now=Math.floor(Date.now()/1000);
+  const sealed=await seal(env,result.next,'session:'+lookup);
+  const old=sessionID(request);
+  const operations=[
+    db(env,'INSERT INTO desk_browser_sessions(id,subject,email,sealed_refresh,refresh_after,expires_at) VALUES(?,?,?,?,?,?)',lookup,result.subject,result.email,sealed,result.refreshAfter,now+sessionLifetime),
+    db(env,'DELETE FROM desk_browser_sessions WHERE expires_at<=?',now)
+  ];
+  if(old)operations.push(db(env,'DELETE FROM desk_browser_sessions WHERE id=?',await sessionLookupID(old)));
+  await env.DB.batch(operations);
+  return sessionCookie(json({user:{email:rememberedUser(platform,result).email,remembered:true}}),id,sessionLifetime);
+}
+async function resumeSession(env,id,platform) {
+  const lookup=await sessionLookupID(id),now=Math.floor(Date.now()/1000);
+  const row=await db(env,'SELECT * FROM desk_browser_sessions WHERE id=? AND expires_at>?',lookup,now).first();
+  if(!row)return null;
+  if(row.refresh_after>now)return rememberedUser(platform,row);
+  const lease=uid();
+  const claim=await db(env,'UPDATE desk_browser_sessions SET lease=?,lease_until=? WHERE id=? AND expires_at>? AND refresh_after<=? AND lease_until<=?',lease,now+15,lookup,now,now,now).run();
+  if(!claim.meta.changes) {
+    const latest=await db(env,'SELECT * FROM desk_browser_sessions WHERE id=? AND expires_at>?',lookup,now).first();
+    if(!latest)return null;
+    if(latest.refresh_after>now)return rememberedUser(platform,latest);
+    fail('Your session is being refreshed. Retry in a moment.',503);
+  }
+  try {
+    const fresh=await exchangeRefresh(await openSealed(env,row.sealed_refresh,'session:'+lookup));
+    if(!fresh||fresh.subject!==row.subject){
+      await db(env,'DELETE FROM desk_browser_sessions WHERE id=? AND lease=?',lookup,lease).run();
+      return null;
+    }
+    const sealed=await seal(env,fresh.next,'session:'+lookup);
+    const saved=await db(env,"UPDATE desk_browser_sessions SET sealed_refresh=?,email=?,refresh_after=?,lease='',lease_until=0 WHERE id=? AND lease=?",sealed,fresh.email,fresh.refreshAfter,lookup,lease).run();
+    return saved.meta.changes?rememberedUser(platform,fresh):null;
+  }finally{
+    await db(env,"UPDATE desk_browser_sessions SET lease='',lease_until=0 WHERE id=? AND lease=?",lookup,lease).run();
+  }
+}
+
+async function identity(request,env) {
   const platform = verifiedSiteUser(request);
   const token = request.headers.get('authorization');
   if (token?.startsWith('Bearer ') && token.length < 9000) {
@@ -35,7 +129,8 @@ async function identity(request) {
     if (!user.email_confirmed_at || !validEmail(email)) fail('Confirm your email before signing in.',401);
     return platform?.email === email ? platform : {id:'email:'+user.id,email};
   }
-  return platform;
+  const remembered=sessionID(request);
+  return remembered?await resumeSession(env,remembered,platform):platform;
 }
 const owns = (workspace,user) => workspace.owner_id === user.id || workspace.owner_email === user.email;
 function requireUser(user) { if(!user) fail('Sign in to continue.',401); }
@@ -261,12 +356,23 @@ async function mcp(request,env) {
   }
 }
 async function api(request,url,env) {
-  const user=await identity(request);
   const route=url.pathname.split('/').filter(Boolean).slice(1).map(decodeURIComponent);
   const method=request.method;
-  if(method==='GET'&&route[0]==='session')return json({user:user?{email:user.email}:null});
-  requireUser(user);
   if(!['GET','HEAD'].includes(method)&&request.headers.get('origin')!==url.origin)fail('Use the Release Desk site to make this change.',403);
+  if(route[0]==='session'&&route.length===1){
+    if(method==='POST')return await startSession(env,request,verifiedSiteUser(request),await body(request));
+    if(method==='DELETE'){
+      const id=sessionID(request);
+      if(id)await db(env,'DELETE FROM desk_browser_sessions WHERE id=?',await sessionLookupID(id)).run();
+      return sessionCookie(json({ok:true}),'',0);
+    }
+  }
+  const user=await identity(request,env);
+  if(method==='GET'&&route[0]==='session'){
+    const response=json({user:user?{email:user.email,...(user.remembered?{remembered:true}:{})}:null});
+    return !user&&sessionID(request)?sessionCookie(response,'',0):response;
+  }
+  requireUser(user);
   if(route[0]==='workspaces'&&route.length===1) {
     if(method==='GET')return json(await inventory(env,user));
     if(method==='POST') {
@@ -384,8 +490,40 @@ async function api(request,url,env) {
         return json({ok:true});
       }
     }
-    if(route[2]==='jira'&&method==='POST'){
-      const input=await body(request);
+    if(route[2]==='jira'&&route[3]==='connection'){
+      if(method==='GET'){
+        return json({connection:await db(env,'SELECT site,project,email,connected_at FROM desk_jira_connections WHERE product_id=?',product.id).first()});
+      }
+      if(method==='POST'){
+        const input=await body(request);
+        const config=jiraConfig(input),email=emailOf(input.email),token=str(input.token,4096);
+        await cipherKey(env);
+        await fetchJira(input);
+        const sealed=await seal(env,token,'jira:'+product.id);
+        const now=new Date().toISOString();
+        await env.DB.batch([
+          db(env,`INSERT INTO desk_jira_connections(product_id,site,project,email,sealed_token,connected_at)
+            VALUES(?,?,?,?,?,?) ON CONFLICT(product_id) DO UPDATE SET site=excluded.site,project=excluded.project,
+            email=excluded.email,sealed_token=excluded.sealed_token,connected_at=excluded.connected_at`,product.id,config.site,config.project,email,sealed,now),
+          db(env,'UPDATE desk_products SET jira_site=?,jira_project=? WHERE id=?',config.site,config.project,product.id)
+        ]);
+        return json({connection:{...config,email,connected_at:now}});
+      }
+      if(method==='DELETE'){
+        await env.DB.batch([
+          db(env,'DELETE FROM desk_jira_connections WHERE product_id=?',product.id),
+          db(env,"UPDATE desk_products SET jira_site='',jira_project='' WHERE id=?",product.id)
+        ]);
+        return json({ok:true});
+      }
+    }
+    if(route[2]==='jira'&&method==='POST'&&['preview','import'].includes(route[3])){
+      let input=await body(request);
+      if(!input.token){
+        const config=await db(env,'SELECT site,project,email,sealed_token FROM desk_jira_connections WHERE product_id=?',product.id).first();
+        if(!config)fail('Connect Jira for this product first.',409);
+        input={...input,...config,token:await openSealed(env,config.sealed_token,'jira:'+product.id)};
+      }
       const config=jiraConfig(input);
       const issues=await fetchJira(input);
       if(route[3]!=='import')return json({issues});
@@ -409,7 +547,7 @@ export default {async fetch(request,env){
     if(url.pathname==='/mcp'&&request.method==='POST')return await mcp(request,env);
     if(url.pathname==='/mcp'&&request.method==='GET')return new Response(null,{status:405,headers:{Allow:'POST'}});
     if(url.pathname.startsWith('/api/'))return await api(request,url,env);
-    if(url.pathname==='/health')return json({status:'ok',storage:Boolean(env.DB)});
+    if(url.pathname==='/health')return json({status:'ok',storage:Boolean(env.DB),secureStorage:Boolean(env.RELEASE_DESK_DATA_KEY)});
     const file=assets.files[url.pathname==='/'?'/index.html':url.pathname];
     if(file&&['GET','HEAD'].includes(request.method))return new Response(request.method==='HEAD'?null:file[1],{headers:{
       'Content-Type':file[0]+'; charset=utf-8','Cache-Control':'no-cache','X-Content-Type-Options':'nosniff',

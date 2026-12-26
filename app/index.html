@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Manage product issues, reminders, QA and release readiness from one workspace.">
+<title>Release Desk · Product operations</title>
+<link rel="stylesheet" href="/styles.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<section id="gate" class="gate">
+  <div class="gate-story">
+    <div class="brand"><span class="brand-mark">R</span> Release Desk</div>
+    <div><h1>Know what’s ready<br>to ship.</h1><p>Track issues, release decisions, and the follow-ups that keep each product moving.</p></div>
+    <div class="gate-chips"><span>Issue tracking</span><span>Release readiness</span><span>Reminders</span></div>
+  </div>
+  <div class="gate-form">
+    <div id="gate-text">
+      <h2 id="auth-title">Sign in</h2>
+      <p id="auth-copy" class="muted">Use your account to open your release workspace.</p>
+      <div id="site-login"></div>
+    </div>
+    <form id="auth-form" hidden>
+      <label id="auth-email-label">Work email<input id="auth-email" name="email" type="email" autocomplete="username" required></label>
+      <label id="auth-password-label"><span id="password-label">Password</span><span class="password"><input id="auth-password" name="password" type="password" autocomplete="current-password" required><button type="button" class="eye" id="password-eye" aria-label="Show password" aria-pressed="false"></button></span></label>
+      <button type="submit" id="auth-submit" class="primary">Sign in</button>
+      <div class="auth-links"><button type="button" class="text-button" id="forgot">Forgot password?</button><button type="button" class="text-button" id="signup">Create an account</button><button type="button" class="text-button" id="resend" hidden>Resend verification</button><button type="button" class="text-button" id="auth-back">Back to sign-in options</button></div>
+    </form>
+    <p id="auth-feedback" role="status" class="muted"></p>
+  </div>
+</section>
+<div id="shell" class="layout" hidden>
+ <aside>
+  <div class="brand"><span class="brand-mark">R</span> Release Desk</div>
+  <div class="selectors">
+   <label>Workspace<select id="workspace"></select></label>
+   <label>Product<select id="product"></select></label>
+   <button class="side-action" id="new-workspace">+ New workspace</button>
+   <button class="side-action" id="new-product">+ New product</button>
+  </div>
+  <nav aria-label="Main navigation" id="navigation"></nav>
+  <div class="footer"><span id="account"></span><button id="sign-out" class="side-action">Sign out</button></div>
+ </aside>
+ <main>
+  <header class="top"><div id="breadcrumb" class="muted">Release Desk</div><div class="top-actions"><button class="secondary" id="refresh">Refresh</button><button class="primary" id="new-record">+ New record</button></div></header>
+  <div class="page-head"><h1 id="view-title"></h1><p id="view-description" class="muted"></p></div>
+  <section id="empty-product" class="card empty" hidden><h2 id="empty-title"></h2><p id="empty-copy" class="muted"></p><button id="empty-action" class="primary"></button></section>
+  <section id="overview" hidden>
+   <div class="metrics" id="metrics"></div>
+   <div class="insights"><section class="card inset"><h2>Release readiness</h2><div id="release-list"></div><button id="qa-update" class="secondary">Download QA update</button></section><section class="card inset"><h2>Due next</h2><div id="due-list"></div></section></div>
+  </section>
+  <section id="portfolio" class="card" hidden>
+   <div class="register-head"><h2>Product inventory</h2><button id="portfolio-export" class="secondary">Export CSV</button></div>
+   <p class="register-count muted" id="portfolio-count"></p>
+   <div class="scroll"><table><thead><tr><th>Product</th><th>Records</th><th>Open issues</th><th>High priority</th><th>Active releases</th><th>Overdue</th></tr></thead><tbody id="portfolio-rows"></tbody></table></div>
+  </section>
+  <section id="register" class="card" hidden>
+   <div class="register-head"><h2 id="register-title">Records</h2><div class="filters"><input type="search" id="search" aria-label="Search records" placeholder="Search records"><select id="status-filter" aria-label="Filter by status"></select><select id="priority-filter" aria-label="Filter by priority"></select><button class="secondary" id="export-register">CSV</button></div></div>
+   <p class="muted register-count" id="register-count"></p>
+   <div class="scroll"><table><thead><tr><th>Record</th><th>Owner</th><th>Priority</th><th>Status</th><th>Due</th></tr></thead><tbody id="record-rows"></tbody></table></div>
+  </section>
+  <section id="knowledge" hidden>
+   <div class="insights integrations">
+    <section class="card inset">
+     <h2>Current product profile</h2><p class="muted">Keep the product purpose, users, features, architecture, business rules, environments, and open questions in one versioned document.</p>
+     <p id="knowledge-status" class="muted" role="status"></p>
+     <form id="knowledge-form">
+      <label>Product knowledge <textarea name="content" rows="12" required maxlength="24000" placeholder="Describe verified product facts in Markdown"></textarea></label>
+      <label>Source links <textarea name="sources" rows="2" placeholder="One link per line"></textarea></label>
+      <label>Change summary <input name="reason" required maxlength="220" placeholder="What changed and why?"></label>
+      <div class="actions">
+       <button type="submit" class="primary" id="knowledge-save">Save version</button>
+       <button type="button" class="secondary" id="knowledge-template">Use starter outline</button>
+       <button type="button" class="secondary" id="knowledge-reload">Load saved version</button>
+      </div>
+     </form>
+    </section>
+    <section class="card inset">
+     <h2>AI refresh permissions</h2>
+     <p class="muted">Only enable these options if the connected Release Desk assistant may read this product’s profile and recent record summaries and save versioned updates.</p>
+     <form id="knowledge-policy">
+      <label class="check-row"><input type="checkbox" name="interval"> Allow a refresh every 48 hours</label>
+      <label class="check-row"><input type="checkbox" name="onFeature"> Queue a refresh when a new feature is recorded</label>
+      <label>Connected AI account email <input name="assistantEmail" type="email" maxlength="254" placeholder="Optional if the connected account owns this workspace"></label>
+      <div class="actions"><button type="submit" class="primary" id="knowledge-policy-save">Save permissions</button><button type="button" class="secondary" id="knowledge-request">Queue refresh now</button></div>
+     </form>
+     <p id="knowledge-policy-status" class="muted" role="status"></p>
+     <p class="muted">A queued refresh is ready for the connected assistant. Unattended processing requires a linked schedule.</p>
+     <button type="button" class="secondary" id="knowledge-ai-instructions">Download assistant instructions</button>
+     <hr>
+     <h2>Handoff to another AI</h2>
+     <p class="muted">Download the current saved profile and source links. Importing a handoff prepares a draft for your review before it is saved.</p>
+     <div class="actions">
+      <button type="button" class="secondary" id="knowledge-export">Download knowledge handoff</button>
+      <button type="button" class="secondary" id="knowledge-import">Import handoff draft</button>
+      <input type="file" id="knowledge-file" accept=".json,application/json" hidden>
+     </div>
+    </section>
+   </div>
+   <section class="card inset"><h2>Version history</h2><div id="knowledge-history"></div></section>
+  </section>
+  <section id="reminder-tools" class="card inset" hidden><h2>Take your reminders with you</h2><p class="muted">Calendar export creates all-day events with an alert one day before each open due date. Import the file into your calendar to receive its alerts.</p><div class="actions"><button id="calendar" class="secondary">Download calendar</button><button id="email-draft" class="secondary">Download reminder email draft</button></div></section>
+  <section id="integrations" hidden>
+   <div class="insights integrations">
+    <section class="card inset">
+     <h2>Jira Cloud</h2><p class="muted">Preview up to 50 recent issues and import the ones you select. Your API token is used only for this request.</p>
+     <form id="jira-form">
+      <label>Site URL<input name="site" type="url" placeholder="https://team.atlassian.net" required></label>
+      <div class="two-fields"><label>Project key<input name="project" placeholder="QA" maxlength="25" required></label><label>Jira email<input name="email" type="email" required></label></div>
+      <label>Jira API token<input name="token" type="password" autocomplete="off" required></label>
+      <button class="secondary" id="jira-preview">Preview issues</button>
+      <fieldset id="jira-results" hidden><legend>Choose issues to import</legend><div id="jira-issues"></div><button class="primary" type="button" id="jira-import">Import selected</button></fieldset>
+     </form>
+     <p class="muted" id="jira-boundary"></p>
+    </section>
+    <section class="card inset">
+     <h2>AI access</h2><p class="muted">Use the Release Desk read-only tools in Codex or ChatGPT when the Sites integration is available. The tools return only products and records you can access.</p>
+     <p class="muted">Download a review file for Claude or another AI tool. Check its sharing rules before uploading it.</p>
+     <button class="secondary" id="ai-export">Download AI review file</button>
+     <hr>
+     <h2>Email reminders</h2><p class="muted">Calendar alerts and downloadable email drafts are available. Sending email requires a verified sender account or domain.</p>
+    </section>
+   </div>
+  </section>
+  <section id="team" class="card inset" hidden>
+   <h2>Workspace members</h2><p class="muted" id="team-copy"></p>
+   <form id="team-form"><label>Teammate’s verified email<input type="email" name="email" required></label><button class="primary">Grant workspace access</button></form>
+   <div id="members"></div>
+  </section>
+  <section id="playbook" hidden>
+   <div class="card inset playbook-intro"><h2>From idea to release</h2><p class="muted">Start with one work item. Keep its owner, expected outcome, evidence, and release decision together.</p>
+    <ol class="flow">
+     <li><strong>Intake</strong><span>Write the user problem and who owns it.</span></li>
+     <li><strong>Plan</strong><span>Agree what must be true for the work to be accepted.</span></li>
+     <li><strong>Build</strong><span>Link the design, code review, and test build.</span></li>
+     <li><strong>Verify</strong><span>Test the actual build and attach evidence.</span></li>
+     <li><strong>Release</strong><span>Make and record the Go or No-go decision.</span></li>
+     <li><strong>Monitor</strong><span>Follow up on incidents and set a due date.</span></li>
+    </ol>
+   </div>
+   <div class="insights playbook-grid">
+    <article class="card inset"><h2>One issue, one clear story</h2><p><strong>Example.</strong> A report export shows the wrong date range.</p><ol><li>Record the expected dates, actual dates, build, and steps.</li><li>Set impact, priority, owner, and a follow-up date.</li><li>After the fix, repeat the steps and check nearby exports.</li></ol></article>
+    <article class="card inset"><h2>What should QA do next?</h2><dl class="decision"><dt>All checks pass on the build</dt><dd>Attach evidence and mark the work verified.</dd><dt>A check fails</dt><dd>Draft an issue, check duplicates, and return it for rework.</dd><dt>Missing access, data, or a deployed fix</dt><dd>Record what is missing and set a reminder to follow up.</dd></dl></article>
+    <article class="card inset"><h2>Release checklist</h2><ul><li>Record scope, build, test environment, and owner.</li><li>Verify core journeys and retest fixed issues.</li><li>Review open high-priority issues linked to that release.</li><li>Record Go, Go with conditions, or No-go and who accepted any exception.</li></ul></article>
+    <article class="card inset"><h2>Daily and weekly rhythm</h2><ul><li>Daily: check overdue work, ready-for-QA items, and fixes to retest.</li><li>Before shipping: run smoke checks and record the release decision.</li><li>Weekly: review repeated failures, aging issues, missed reminders, and candidates for automation.</li></ul></article>
+   </div>
+  </section>
+  <p id="feedback" class="notice" role="status" hidden></p>
+ </main>
+</div>
+<dialog id="edit"><form id="record-form"><div class="dialog-head"><h2 id="record-title">New record</h2><button class="secondary close" type="button" aria-label="Close">×</button></div>
+ <div class="record-fields">
+  <label>Type<select name="type"></select></label><label>Status<select name="status"></select></label>
+  <label class="wide">Title<input name="title" required maxlength="180"></label>
+  <label>Owner<input name="owner" maxlength="100"></label><label>Due date<input type="date" name="due"></label>
+  <label>Priority<select name="priority"></select></label><label>Platform<select name="platform"></select></label>
+  <label>Release / scope<input name="scope" list="release-scopes" maxlength="140"></label><datalist id="release-scopes"></datalist>
+  <label>Ticket / reference<input name="reference" maxlength="100"></label>
+  <label>Build / environment<input name="build" maxlength="180"></label><label>Tracker link<input name="source" type="url"></label>
+  <label class="wide">Evidence link<input name="evidence" type="url"></label>
+  <label id="feature-field" class="wide check-row" hidden><input type="checkbox" name="feature"> Mark this work item as a new feature</label>
+  <label class="wide">Notes<textarea name="notes" maxlength="7000"></textarea></label>
+ </div>
+ <div id="record-links" class="actions"></div>
+ <p id="record-error" class="error" role="alert"></p>
+ <div class="dialog-foot"><button type="button" class="text-button danger" id="delete-record">Delete record</button><button class="primary" id="save-record">Save record</button></div>
+</form></dialog>
+<dialog id="create"><form id="create-form"><div class="dialog-head"><h2 id="create-title"></h2><button class="secondary close" type="button" aria-label="Close">×</button></div><label>Name<input name="name" maxlength="120" required></label><p id="create-error" class="error" role="alert"></p><div class="dialog-foot"><button class="secondary close" type="button">Cancel</button><button class="primary">Create</button></div></form></dialog>
+</body>
+</html>

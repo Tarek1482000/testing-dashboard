@@ -1,0 +1,160 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
+
+const bundle=await readFile('dist/server/index.js','utf8');
+const {default:worker}=await import('data:text/javascript;base64,'+Buffer.from(bundle).toString('base64'));
+const sqlite=new DatabaseSync(':memory:');
+sqlite.exec('PRAGMA foreign_keys=ON;');
+for(const name of ['0000_release_desk','0001_product_knowledge'])sqlite.exec(await readFile('drizzle/'+name+'.sql','utf8'));
+const DB={
+  prepare(query) {
+    return {bind(...args) {
+      const stmt=sqlite.prepare(query);
+      return {
+        first:async()=>stmt.get(...args)||null,
+        all:async()=>({results:stmt.all(...args)}),
+        run:async()=>({meta:{changes:Number(stmt.run(...args).changes)}})
+      };
+    }};
+  },
+  async batch(statements){
+    sqlite.exec('BEGIN');
+    try{const results=[];for(const statement of statements)results.push(await statement.run());sqlite.exec('COMMIT');return results;}
+    catch(error){sqlite.exec('ROLLBACK');throw error;}
+  }
+};
+const owner={id:'owner',email:'owner@example.invalid'},member={id:'member',email:'member@example.invalid'}, outsider={id:'outsider',email:'outsider@example.invalid'};
+const origin='https://release.example.invalid';
+let passes=0;
+async function hit(path,options={}){
+ const {method='GET',data,user=owner,status=200,csrf=false,headers:extra={}}=options;
+ const headers=new Headers({Origin:csrf?'https://another.example.invalid':origin,'Content-Type':'application/json',...extra});
+ if(user){headers.set('oai-authenticated-user-id',user.id);headers.set('oai-authenticated-user-email',user.email);}
+ const response=await worker.fetch(new Request(origin+path,{method,headers,body:data===undefined?undefined:JSON.stringify(data)}),{DB});
+ const result=await response.json();
+ assert.equal(response.status,status,path+' '+JSON.stringify(result));
+ passes++;
+ return result;
+}
+assert.equal((await hit('/api/session',{user:null})).user,null);
+await hit('/api/workspaces',{user:null,status:401});
+await hit('/api/workspaces',{method:'POST',data:{name:'Wrong origin'},csrf:true,status:403});
+await hit('/api/workspaces',{method:'POST',data:{name:' '},status:400});
+const workspace=await hit('/api/workspaces',{method:'POST',data:{name:'Team A'},status:201});
+const base='/api/workspaces/'+workspace.id;
+const p1=await hit(base+'/products',{method:'POST',data:{name:'Product A'},status:201});
+const p2=await hit(base+'/products',{method:'POST',data:{name:'Product B'},status:201});
+await hit(base+'/products',{method:'POST',data:{name:'Product A'},status:409});
+await hit(base+'/products',{user:outsider,status:404});
+await hit(base+'/members',{method:'POST',data:{email:member.email}});
+assert.equal((await hit(base+'/products',{user:member})).length,2);
+await hit(base+'/products',{user:member,method:'POST',data:{name:'Forbidden'},status:403});
+await hit(base+'/members',{user:member,status:403});
+const p='/api/products/'+p1.id;
+const r=p+'/records';
+await hit(r,{user:outsider,status:404});
+await hit(r,{method:'POST',data:{type:'Issues',status:'Invalid',title:'Wrong status'},status:400});
+await hit(r,{method:'POST',data:{type:'Issues',status:'Open',title:'Bad URL',source:'javascript:void(0)'},status:400});
+await hit(r,{method:'POST',data:{type:'Reminders',status:'Open',title:'Missing date'},status:400});
+await hit(r,{method:'POST',data:{type:'Reminders',status:'Open',title:'Invalid date',due:'2027-02-30'},status:400});
+const issue=await hit(r,{method:'POST',user:member,status:201,data:{type:'Issues',status:'Open',title:'Mismatch on export',priority:'High',scope:'V2',reference:'QA-9',notes:'should stay private',due:'2027-02-27'}});
+assert.equal((await hit('/api/products/'+p2.id+'/records')).length,0);
+const portfolio=await hit(base+'/portfolio?day=2027-03-01',{user:member});
+assert.deepEqual(portfolio.map(row=>[row.name,row.issues,row.risk,row.overdue]),[['Product A',1,1,1],['Product B',0,0,0]]);
+await hit(base+'/portfolio',{user:outsider,status:404});
+await hit(base+'/portfolio?day=wrong',{status:400});
+const edit={...issue,title:'Edited issue'};
+await hit(r+'/'+issue.id,{method:'PUT',data:edit});
+await hit(r+'/'+issue.id,{method:'PUT',data:edit,status:409});
+await hit(r+'/'+issue.id,{method:'DELETE',data:{revision:issue.revision},status:409});
+await hit(r,{method:'POST',data:{type:'Releases',status:'Go',title:'V2'},status:409});
+await hit(r,{method:'POST',data:{type:'Releases',status:'Go with conditions',title:'V2'},status:400});
+await hit(r,{method:'POST',data:{type:'Releases',status:'Go with conditions',title:'V2',notes:'Risk owner documented; retry before rollout'},status:201});
+const toolList=await hit('/mcp',{method:'POST',user:null,data:{jsonrpc:'2.0',id:1,method:'tools/list'}});
+assert.equal(toolList.result.tools.length,5);
+const call={jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'get_release_overview',arguments:{product_id:p1.id}}};
+assert.equal((await hit('/mcp',{method:'POST',user:null,data:call})).result.isError,true);
+assert.equal((await hit('/mcp',{method:'POST',user:outsider,data:call})).result.isError,true);
+const ai=JSON.parse((await hit('/mcp',{method:'POST',user:member,data:call})).result.content[0].text);
+assert.equal(ai.records.length,2);
+assert.equal(ai.records.some(item=>Object.hasOwn(item,'notes')),false);
+await hit(p+'/jira/preview',{method:'POST',data:{site:'https://atlassian.net.example.invalid',project:'QA'},status:400});
+await hit(p+'/jira/preview',{method:'POST',data:{site:'https://a.atlassian.net:123',project:'QA'},status:400});
+await hit(p+'/jira/preview',{method:'POST',data:{site:'https://a.atlassian.net',project:'QA'},status:400});
+const realFetch=globalThis.fetch;
+try{
+ globalThis.fetch=async()=>new Response('',{status:401});
+ const jira={site:'https://a.atlassian.net',project:'QA',email:owner.email,token:'mock-test-token'};
+ await hit(p+'/jira/preview',{method:'POST',data:jira,status:422});
+ globalThis.fetch=async(url,options)=>{
+   assert.equal(url,'https://a.atlassian.net/rest/api/3/search/jql');assert.equal(options.redirect,'error');
+   return Response.json({issues:[{key:'QA-50',fields:{summary:'External issue',status:{name:'Done',statusCategory:{key:'done'}},priority:{name:'Medium'}}}]});
+ };
+ const preview=await hit(p+'/jira/preview',{method:'POST',data:jira});
+ assert.equal(preview.issues[0].key,'QA-50');
+ assert.equal((await hit(p+'/jira/import',{method:'POST',data:{...jira,keys:['QA-50']}})).created,1);
+ assert.equal((await hit(p+'/jira/import',{method:'POST',data:{...jira,keys:['QA-50']}})).created,0);
+ globalThis.fetch=async()=>Response.json({id:'test',email:'verified@example.invalid',email_confirmed_at:'2026-01-01'});
+ const verifiedHeaders={Authorization:'Bearer mock'};
+ assert.equal((await hit('/api/session',{headers:verifiedHeaders})).user.email,'verified@example.invalid');
+ assert.equal((await hit('/api/workspaces',{headers:verifiedHeaders})).length,0);
+ await hit(r,{headers:verifiedHeaders,status:404});
+ await hit(base+'/members',{method:'POST',data:{email:'verified@example.invalid'}});
+ assert.equal((await hit('/api/workspaces',{headers:verifiedHeaders})).length,1);
+ await hit(r,{headers:verifiedHeaders});
+ await hit(base+'/members',{headers:verifiedHeaders,status:403});
+ globalThis.fetch=async()=>Response.json({id:'test',email:'pending@example.invalid'});
+ await hit('/api/session',{user:null,headers:{Authorization:'Bearer mock'},status:401});
+}finally{globalThis.fetch=realFetch;}
+await hit(base+'/members',{method:'DELETE',data:{email:member.email}});
+await hit(r,{user:member,status:404});
+const k=p+'/knowledge';
+const initial=await hit(k);
+assert.equal(initial.current,null);
+assert.equal(initial.policy.interval,false);
+assert.equal(initial.policy.onFeature,false);
+await hit(k,{user:outsider,status:404});
+const profile={content:'# Product overview\nValidated behavior.',reason:'Initial notes',sources:['https://docs.example.invalid/product'],base_revision:0};
+await hit(k+'/versions',{method:'POST',status:201,data:profile});
+await hit(k+'/versions',{method:'POST',status:409,data:profile});
+assert.equal((await hit('/api/products/'+p2.id+'/knowledge')).current,null);
+function knowledgeTool(name,arguments_={},user=owner){
+ return hit('/mcp',{method:'POST',user,data:{jsonrpc:'2.0',id:3,method:'tools/call',params:{name,arguments:arguments_}}}).then(({result})=>result);
+}
+const asJSON=result=>JSON.parse(result.content[0].text);
+assert.deepEqual(asJSON(await knowledgeTool('list_due_knowledge_updates')),[]);
+assert.equal((await knowledgeTool('get_product_knowledge',{product_id:p1.id})).isError,true);
+await hit(k+'/policy',{method:'PUT',user:outsider,status:404,data:{interval:true,onFeature:true}});
+await hit(k+'/policy',{method:'PUT',data:{interval:false,onFeature:true,assistantEmail:outsider.email}});
+assert.deepEqual(asJSON(await knowledgeTool('list_due_knowledge_updates',{},outsider)),[]);
+const feature=await hit(r,{method:'POST',status:201,data:{type:'Work',title:'New analytics feature',status:'Intake',feature:true}});
+assert.equal(feature.feature,true);
+assert.deepEqual(asJSON(await knowledgeTool('list_due_knowledge_updates',{},owner)),[]);
+assert.equal(asJSON(await knowledgeTool('list_due_knowledge_updates',{},outsider))[0].id,p1.id);
+assert.equal((await knowledgeTool('get_product_knowledge',{product_id:p1.id},owner)).isError,true);
+assert.equal((await knowledgeTool('get_product_knowledge',{product_id:p2.id},outsider)).isError,true);
+const context=asJSON(await knowledgeTool('get_product_knowledge',{product_id:p1.id},outsider));
+assert.equal(context.new_features[0].title,feature.title);
+assert.equal(context.current.content,profile.content);
+assert.equal(Object.hasOwn(context.refresh,'assistantEmail'),false);
+assert.equal(context.records.some(record=>Object.hasOwn(record,'notes')),false);
+const draft={...profile,reason:'Update from new feature',product_id:p1.id,base_revision:context.base_revision,policy_revision:context.policy_revision,feature_cursor:context.feature_cursor};
+const updated=asJSON(await knowledgeTool('save_product_knowledge_update',draft,outsider));
+assert.equal(updated.kind,'assistant');
+assert.equal((await hit(k)).policy.due,false);
+assert.equal((await knowledgeTool('save_product_knowledge_update',draft,outsider)).isError,true);
+const version=await hit(k+'/versions/'+updated.seq);
+assert.equal(version.reason,draft.reason);
+await hit('/api/products/'+p2.id+'/knowledge/versions/'+updated.seq,{status:404});
+await hit(k+'/policy',{method:'PUT',data:{interval:true,onFeature:false}});
+await hit(k+'/request',{method:'POST',data:{}});
+const retry=asJSON(await knowledgeTool('get_product_knowledge',{product_id:p1.id}));
+assert.equal(retry.refresh.due,true);
+await hit(k+'/policy',{method:'PUT',data:{interval:false,onFeature:false}});
+assert.equal((await knowledgeTool('save_product_knowledge_update',{...draft,base_revision:retry.base_revision,policy_revision:retry.policy_revision})).isError,true);
+await hit(k+'/request',{method:'POST',data:{},status:409});
+await hit(k+'/policy',{method:'PUT',data:{interval:true,onFeature:false}});
+sqlite.prepare('UPDATE desk_knowledge_policy SET last_sync_at=? WHERE product_id=?').run('2020-01-01T00:00:00.000Z',p1.id);
+assert.equal((await hit(k)).policy.due,true);
+console.log('PASS '+passes+' HTTP cases and associated assertions');

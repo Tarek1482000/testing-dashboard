@@ -44,4 +44,4 @@ Run `node scripts/build.mjs` and `node --no-warnings tests/api.mjs`. The second 
 
 Set `RELEASE_DESK_PUBLIC_KEY` to a Supabase publishable key, `RELEASE_DESK_SUPABASE_URL` to the Supabase HTTPS origin, and `RELEASE_DESK_SITE_URL` to the Release Desk HTTPS origin. The optional `RELEASE_DESK_ALTERNATE_SITE_URL` lets an operator prepare a second approved sign-in return origin during a domain migration. Add any needed private-hosting manifest locally and keep it out of source releases.
 
-Run `node scripts/build.mjs` followed by `node --no-warnings tests/api.mjs`. The test runner uses synthetic data and mocks external authentication and Jira. The public GitHub Actions release runs those checks with fixture configuration and publishes the tagged source archive.
+Run `node scripts/build.mjs` followed by `node --no-warnings tests/api.mjs`. The test runner uses synthetic data and mocks external authentication and Jira. Update `VERSION` for each shipped source release. GitHub Actions runs these checks with fixture configuration and publishes the versioned source archive only after the checks pass.

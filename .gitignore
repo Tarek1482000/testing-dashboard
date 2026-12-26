@@ -1,0 +1,8 @@
+dist/
+.env
+.env.*
+node_modules/
+
+# Deployment settings stay outside public source releases.
+app/public-config.json
+.openai/hosting.json

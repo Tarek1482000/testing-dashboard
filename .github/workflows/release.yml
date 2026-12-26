@@ -1,0 +1,58 @@
+name: Publish source release
+
+on:
+  push:
+    branches: [main, master]
+    paths: [VERSION, ".github/workflows/release.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Validate source release version
+        shell: bash
+        run: |
+          version="$(cat VERSION)"
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Set VERSION to vMAJOR.MINOR.PATCH."
+            exit 1
+          fi
+      - name: Build and test against fixtures
+        env:
+          RELEASE_DESK_PUBLIC_KEY: sb_publishable_fixture_only
+          RELEASE_DESK_SITE_URL: https://release.example.invalid/
+          RELEASE_DESK_SUPABASE_URL: https://auth.example.invalid/
+        run: |
+          node scripts/build.mjs
+          node --input-type=module --check < dist/server/index.js
+          node --no-warnings tests/api.mjs
+      - name: Publish release for this source revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          version="$(cat VERSION)"
+          if published_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$version" --jq .sha 2>/dev/null)"; then
+            if [[ "$published_sha" != "$GITHUB_SHA" ]]; then
+              echo "VERSION already points to another commit. Bump VERSION before publishing."
+              exit 1
+            fi
+          fi
+          if gh release view "$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists."
+          else
+            gh release create "$version" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --generate-notes --title "Release Desk $version"
+          fi

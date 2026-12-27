@@ -292,7 +292,10 @@ function navigate(view,filter=''){
  render();
  if(view==='Product Knowledge')loadKnowledge().catch(e=>notice(err(e),true));
  if(view==='Integrations')loadJiraConnection().catch(e=>notice(err(e),true));
- if(view==='AI Manage')loadAiConnections().catch(e=>notice(err(e),true));
+ if(view==='AI Manage'){
+   $('view-title').scrollIntoView?.({block:'start'});
+   loadAiConnections().catch(e=>notice(err(e),true));
+ }
  if(view==='Team')loadMembers().catch(e=>notice(err(e),true));
  if(view==='Portfolio')loadPortfolio().catch(e=>notice(err(e),true));
 }
@@ -877,75 +880,146 @@ $('knowledge-file').onchange=async event=>{
 resetKnowledge();
 
 const aiAccountForm=$('ai-account-form');
-let aiEdit=null;
+const aiClients={
+ ChatGPT:{url:'https://chatgpt.com/',help:'Open ChatGPT, select the Release Desk connector, and use the account shown above.',custom:false},
+ Codex:{url:'https://chatgpt.com/codex',help:'Open Codex and connect Release Desk from Plugins. Use the account shown above.',custom:false},
+ Claude:{url:'https://claude.ai/',help:'In Claude, open Connectors and add a custom connector if your account supports it. Use the Release Desk URL below.',custom:true},
+ 'Other MCP client':{url:'',help:'In your AI app, add a remote MCP connector using the URL below and sign in with the account shown above.',custom:true}
+};
+let aiEdit=null,aiSelected=null,aiEntries=[];
+function updateAiEmailLabel(){
+ const provider=aiAccountForm.elements.provider.value;
+ $('ai-email-label').querySelector('span').textContent=provider==='Other MCP client'?'Email you use in your AI app':'Email you use in '+provider;
+}
 function resetAiEditor(){
  aiEdit=null;
  aiAccountForm.reset();
  $('ai-account-title').textContent='Add an AI account';
- $('ai-account-cancel').hidden=true;
+ $('ai-advanced').open=false;
+ updateAiEmailLabel();
+}
+function showAiEditor(item){
+ resetAiEditor();
+ $('ai-editor').hidden=false;
+ if(item){
+   aiEdit=item.id;
+   $('ai-account-title').textContent='Edit AI account';
+   for(const field of ['name','provider','email'])aiAccountForm.elements[field].value=item[field];
+   aiAccountForm.elements.permission.value=item.can_update?'write':'read';
+   aiAccountForm.elements.enabled.checked=Boolean(item.enabled);
+   $('ai-advanced').open=true;
+   updateAiEmailLabel();
+ }
+ aiAccountForm.elements.email.focus();
 }
 function resetAiConnections(){
  resetAiEditor();
+ aiSelected=null;aiEntries=[];
  $('ai-accounts').replaceChildren();
  $('ai-manage-status').textContent='';
- aiAccountForm.hidden=true;
+ $('ai-guide').hidden=true;
+ $('ai-editor').hidden=true;
 }
-async function loadAiConnections(){
- const product=state.product;
- if(!product)return;
+function showAiGuide(item){
+ $('ai-guide').hidden=!item?.enabled;
+ $('ai-check-result').textContent='';
+ if(!item?.enabled)return;
+ aiSelected=item.id;
+ const info=aiClients[item.provider]||aiClients['Other MCP client'];
+ $('ai-guide-title').textContent=item.last_used_at?'Use '+item.provider+' with '+product()?.name:'Finish setting up '+item.provider;
+ $('ai-guide-account').textContent=item.email+' · '+(item.can_update?'Read and update':'Read only');
+ $('ai-guide-status').textContent=item.last_used_at?'Verified':'Setup needed';
+ $('ai-guide-status').dataset.state=item.last_used_at?'verified':'waiting';
+ $('ai-client-step').textContent=item.provider==='Other MCP client'?'Add Release Desk to your AI':'Open '+item.provider+' and select Release Desk';
+ $('ai-client-instruction').textContent=info.help;
+ $('ai-open-client').hidden=!info.url;
+ $('ai-open-client').href=info.url||'#';
+ $('ai-open-client').textContent='Open '+item.provider;
+ $('ai-server-details').open=info.custom;
+ $('ai-test-prompt').value='Use the Release Desk connector to run verify_product_ai_connection for product ID "'+state.product+'". Tell me whether the connection works and which access I have.';
+}
+async function loadAiConnections(selected=aiSelected){
+ const id=state.product;
+ if(!id)return;
  $('ai-server-url').value=new URL('/mcp',location.origin).href;
+ $('ai-add-account').hidden=!isOwner();
  if(!isOwner()){
    $('ai-manage-status').textContent='The workspace owner manages AI access for this product.';
-   aiAccountForm.hidden=true;
    return;
  }
- const entries=await req(path('products',product,'ai-connections'));
- if(product!==state.product)return;
- aiAccountForm.hidden=false;
- $('ai-manage-status').textContent=entries.length
-   ?'These access rules apply only to this product. Sign in from the AI client to finish connecting.'
-   :'No accounts added. Once you add an account here, this list controls access to product knowledge.';
+ const entries=await req(path('products',id,'ai-connections'));
+ if(id!==state.product)return;
+ aiEntries=entries;
+ $('ai-manage-status').textContent=entries.length?'Accounts here can access this product only.':'Add the account you use in ChatGPT, Codex, Claude, or another MCP client.';
  $('ai-accounts').replaceChildren(...entries.map(item=>{
-   const row=el('div',undefined,'mini-row ai-account-row'),details=el('div');
-   details.append(el('strong',item.name+' · '+item.provider));
+   const row=el('div',undefined,'mini-row ai-account-row'),details=el('div'),status=el('span',!item.enabled?'Disabled':item.last_used_at?'Verified':'Setup needed','ai-badge');
+   status.dataset.state=!item.enabled?'disabled':item.last_used_at?'verified':'waiting';
+   details.append(el('strong',item.name+' · '+item.provider),status);
    details.append(el('small',item.email+' · '+(item.can_update?'Read and update':'Read only')));
-   details.append(el('small',!item.enabled?'Disabled':item.last_used_at?'Last account access '+new Date(item.last_used_at).toLocaleString():'Allowed · waiting for first access'));
+   if(item.enabled&&item.last_used_at)details.append(el('small','Last checked '+new Date(item.last_used_at).toLocaleString()));
    const actions=el('div',undefined,'actions');
-   actions.append(button('Edit',()=>{
-     aiEdit=item.id;
-     $('ai-account-title').textContent='Edit AI account';
-     $('ai-account-cancel').hidden=false;
-     for(const field of ['name','provider','email'])aiAccountForm.elements[field].value=item[field];
-     aiAccountForm.elements.permission.value=item.can_update?'write':'read';
-     aiAccountForm.elements.enabled.checked=Boolean(item.enabled);
-     aiAccountForm.elements.name.focus();
-   }));
+   if(item.enabled){
+     actions.append(button(item.last_used_at?'Connection steps':'Finish setup',()=>{
+       showAiGuide(item);
+       $('ai-guide').scrollIntoView?.({block:'start'});
+     }));
+   }
+   actions.append(button('Edit',()=>showAiEditor(item)));
    if(item.enabled){
      const revoke=button('Disable',()=>busy(revoke,async()=>{
-       await req(path('products',product,'ai-connections',item.id),'DELETE',{});
-       if(product===state.product){resetAiEditor();await loadAiConnections();notice('AI access disabled.');}
+       await req(path('products',id,'ai-connections',item.id),'DELETE',{});
+       if(id===state.product){$('ai-editor').hidden=true;resetAiEditor();await loadAiConnections();notice('AI access disabled.');}
      }));
      actions.append(revoke);
    }
    row.append(details,actions);
    return row;
  }));
+ showAiGuide(entries.find(row=>row.id===selected&&row.enabled)||entries.find(row=>row.enabled&&!row.last_used_at)||entries.find(row=>row.enabled));
+ if(!entries.length&&aiEdit===null)$('ai-editor').hidden=false;
 }
 aiAccountForm.onsubmit=event=>{
  event.preventDefault();
  busy($('ai-account-save'),async()=>{
    const product=state.product,id=aiEdit;
    const values=Object.fromEntries(new FormData(aiAccountForm));
-   const data={name:values.name,provider:values.provider,email:values.email,canUpdate:values.permission==='write',enabled:aiAccountForm.elements.enabled.checked};
+   const name=values.name.trim()||(values.provider+' · '+values.email.trim()).slice(0,70);
+   const data={name,provider:values.provider,email:values.email,canUpdate:values.permission==='write',enabled:aiAccountForm.elements.enabled.checked};
    const url=id?path('products',product,'ai-connections',id):path('products',product,'ai-connections');
-   await req(url,id?'PUT':'POST',data);
-   if(product===state.product){resetAiEditor();await loadAiConnections();notice('Access saved for this product.');}
+   const response=await req(url,id?'PUT':'POST',data);
+   if(product===state.product){
+     resetAiEditor();
+     $('ai-editor').hidden=true;
+     await loadAiConnections(id||response.id);
+     if(data.enabled){
+       $('ai-guide').scrollIntoView?.({block:'start'});
+       notice('Access saved. Follow the connection steps above.');
+     }else notice('Account saved with access disabled.');
+   }
  });
 };
-$('ai-account-cancel').onclick=resetAiEditor;
+async function copyAiValue(id,message){
+ const input=$(id);
+ try {
+   await navigator.clipboard.writeText(input.value);
+   notice(message);
+ }catch{
+   input.focus();
+   input.select();
+   notice('Text selected. Copy it with your browser.');
+ }
+}
+aiAccountForm.elements.provider.onchange=updateAiEmailLabel;
+$('ai-add-account').onclick=()=>showAiEditor();
+$('ai-account-cancel').onclick=()=>{resetAiEditor();$('ai-editor').hidden=true;};
 $('open-ai-manage').onclick=()=>navigate('AI Manage');
 $('ai-open-knowledge').onclick=()=>navigate('Product Knowledge');
-$('ai-copy-server').onclick=()=>busy($('ai-copy-server'),async()=>{
- await navigator.clipboard.writeText($('ai-server-url').value);
- notice('MCP URL copied.');
+$('ai-copy-server').onclick=()=>copyAiValue('ai-server-url','MCP URL copied.');
+$('ai-copy-prompt').onclick=()=>copyAiValue('ai-test-prompt','Test message copied.');
+$('ai-check').onclick=()=>busy($('ai-check'),async()=>{
+ const id=aiSelected;
+ await loadAiConnections(id);
+ const item=aiEntries.find(row=>row.id===id);
+ if(!item?.enabled)return;
+ $('ai-check-result').textContent=item.last_used_at?'Verified. This account has reached Release Desk.':'Still waiting. Run the test message in the selected AI app, then check again.';
 });

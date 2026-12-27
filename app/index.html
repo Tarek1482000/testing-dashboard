@@ -134,30 +134,47 @@
    </div>
   </section>
   <section id="ai-manage" hidden>
-   <div class="insights integrations">
+   <section id="ai-guide" class="card inset ai-next" hidden>
+    <div class="ai-guide-heading"><div><h2 id="ai-guide-title">Finish connecting</h2><p id="ai-guide-account" class="muted"></p></div><span id="ai-guide-status" class="ai-badge"></span></div>
+    <ol class="ai-setup-steps">
+      <li><strong id="ai-client-step">Open your AI app</strong>
+       <p id="ai-client-instruction" class="muted"></p>
+       <div class="actions"><a id="ai-open-client" class="secondary" target="_blank" rel="noopener noreferrer" hidden></a></div>
+       <details id="ai-server-details"><summary>Connector URL</summary>
+        <label>Release Desk MCP URL<input id="ai-server-url" type="url" readonly></label>
+        <button type="button" class="secondary" id="ai-copy-server">Copy URL</button>
+       </details>
+      </li>
+      <li><strong>Run the connection test</strong><p class="muted">Paste this message into a chat with the Release Desk connector selected.</p>
+       <textarea id="ai-test-prompt" rows="2" aria-label="Connection test message" readonly></textarea>
+       <button type="button" class="primary" id="ai-copy-prompt">Copy test message</button>
+      </li>
+      <li><strong>Check that it worked</strong><p class="muted">After the AI replies, come back here and check the result.</p>
+       <button type="button" class="secondary" id="ai-check">Check connection</button>
+       <p id="ai-check-result" class="muted" role="status"></p>
+      </li>
+    </ol>
+    <button type="button" class="secondary" id="ai-open-knowledge">Open Product Knowledge</button>
+   </section>
+   <div class="insights integrations ai-manage-grid">
     <section class="card inset">
-     <h2>AI accounts for this product</h2>
-     <p class="muted">Authorize each verified account separately. A read-only account can open product knowledge. An update account can save a new version when refresh permissions allow it.</p>
+     <div class="ai-guide-heading"><h2>AI accounts for this product</h2><button type="button" class="secondary" id="ai-add-account">Add account</button></div>
      <p id="ai-manage-status" class="muted" role="status"></p>
      <div id="ai-accounts"></div>
     </section>
-    <section class="card inset">
+    <section class="card inset" id="ai-editor" hidden>
      <h2 id="ai-account-title">Add an AI account</h2>
-     <form id="ai-account-form" hidden>
-      <label>Connection name<input name="name" maxlength="70" required placeholder="e.g. QA review"></label>
-      <div class="two-fields">
-       <label>AI client<select name="provider"><option>ChatGPT</option><option>Codex</option><option>Claude</option><option>Other MCP client</option></select></label>
+     <form id="ai-account-form">
+      <label>Which AI do you use?<select name="provider"><option>ChatGPT</option><option>Codex</option><option>Claude</option><option>Other MCP client</option></select></label>
+      <label id="ai-email-label"><span>Email you use in ChatGPT</span><input name="email" type="email" maxlength="254" required></label>
+      <p class="muted">Use the email you sign into the AI with. It can be different from your Release Desk email.</p>
+      <details id="ai-advanced"><summary>More options</summary>
+       <label>Display name <input name="name" maxlength="70" placeholder="Optional"></label>
        <label>Access<select name="permission"><option value="read">Read only</option><option value="write">Read and update knowledge</option></select></label>
-      </div>
-      <label>Verified account email<input name="email" type="email" maxlength="254" required></label>
-      <label class="check-row"><input type="checkbox" name="enabled" checked> Enable this account</label>
-      <div class="actions"><button type="submit" class="primary" id="ai-account-save">Save access</button><button type="button" class="secondary" id="ai-account-cancel" hidden>Cancel edit</button></div>
+       <label class="check-row"><input type="checkbox" name="enabled" checked> Enable this account</label>
+      </details>
+      <div class="actions"><button type="submit" class="primary" id="ai-account-save">Save and continue</button><button type="button" class="secondary" id="ai-account-cancel">Cancel</button></div>
      </form>
-     <hr>
-     <h2>Open Release Desk in your AI client</h2>
-     <p class="muted">For ChatGPT or Codex, use the Release Desk connector. For Claude or another MCP client that supports the private Site sign-in, add the server URL. Sign in with the email allowed above. If the client cannot connect, use the downloadable handoff in Product Knowledge.</p>
-     <label>Release Desk MCP URL<input id="ai-server-url" type="url" readonly></label>
-     <div class="actions"><button type="button" class="secondary" id="ai-copy-server">Copy URL</button><button type="button" class="secondary" id="ai-open-knowledge">Open Product Knowledge</button></div>
     </section>
    </div>
   </section>

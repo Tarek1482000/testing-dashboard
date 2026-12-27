@@ -22,3 +22,19 @@ dialog{background:var(--paper);border:1px solid var(--line);border-radius:14px;p
 #jira-issues .jira-option{padding:6px 2px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 .ai-account-row{flex-wrap:wrap;overflow-wrap:anywhere}
 #ai-server-url{margin-bottom:8px}
+.ai-next{margin-bottom:18px;scroll-margin-top:18px}
+.ai-manage-grid{align-items:start}
+.ai-guide-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.ai-guide-heading p{margin-top:6px}
+.ai-badge{font-size:.75rem;display:inline-block;border-radius:999px;padding:3px 9px;line-height:1.5;background:#edf2ee;color:#3b544a}
+.ai-badge[data-state=waiting]{background:#fff3dc;color:#744b12}
+.ai-badge[data-state=verified]{background:#e3f6eb;color:#175b42}
+.ai-account-row .ai-badge{margin-left:8px}
+.ai-setup-steps{margin:18px 0;padding-left:1.6rem;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}
+.ai-setup-steps li{min-width:0;padding:10px 12px 10px 0}
+.ai-setup-steps p{margin:6px 0 12px}
+.ai-setup-steps textarea{width:100%;min-height:5rem;margin-bottom:8px}
+#ai-editor form,#ai-advanced[open]{display:grid;gap:13px;margin-top:12px}
+#ai-server-details{margin-top:10px}
+#ai-server-details label{margin-top:8px}
+@media(max-width:940px){.ai-setup-steps{grid-template-columns:1fr;gap:7px}}

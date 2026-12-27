@@ -2,7 +2,7 @@ const $=id=>document.getElementById(id);
 const authForm=$('auth-form'), recordForm=$('record-form'), jiraForm=$('jira-form');
 const groups={Work:['Intake','In progress','Ready for QA','Verified','Done'],Issues:['Open','In progress','Ready for retest','Fixed','Closed'],Releases:['Planned','In validation','Go','Go with conditions','No-go','Shipped'],'Test Cases':['Not run','Pass','Fail','Blocked'],'QA Runs':['Planned','Running','Pass','Fail','Partial'],Reminders:['Open','Done']};
 const priorities=['Low','Medium','High','Critical'],platforms=['Web','Mobile','API','Cross-platform'];
-const views={Overview:'An overview of open issues, upcoming dates, and release decisions.',Portfolio:'Compare issues, releases, and overdue work across this workspace’s products.','Product Knowledge':'Maintain a product profile, refresh permissions, and a portable AI handoff.',Issues:'Triage, assign, and retest issues for this product.',Releases:'Track scope, readiness, and the final release decision.',Reminders:'Find overdue work and check what needs a follow-up.',Work:'Manage work from intake to verification.','Test Cases':'Record test outcomes and supporting evidence.','QA Runs':'Track smoke, regression, and retest runs.',Integrations:'Bring in Jira issues and prepare a scoped review for your AI tools.',Team:'Manage who can access this workspace.','Workflow Playbook':'A practical guide for making software changes and deciding when to ship.'};
+const views={Overview:'An overview of open issues, upcoming dates, and release decisions.',Portfolio:'Compare issues, releases, and overdue work across this workspace’s products.','Product Knowledge':'Maintain a product profile, refresh permissions, and a portable AI handoff.','AI Manage':'Choose which AI accounts can read or refresh this product’s knowledge.',Issues:'Triage, assign, and retest issues for this product.',Releases:'Track scope, readiness, and the final release decision.',Reminders:'Find overdue work and check what needs a follow-up.',Work:'Manage work from intake to verification.','Test Cases':'Record test outcomes and supporting evidence.','QA Runs':'Track smoke, regression, and retest runs.',Integrations:'Bring in Jira issues and prepare a scoped review for your AI tools.',Team:'Manage who can access this workspace.','Workflow Playbook':'A practical guide for making software changes and deciding when to ship.'};
 const apiProject='__SUPABASE_URL__';
 const apiKey='__PUBLIC_SUPABASE_KEY__';
 const authReturnURL='__RELEASE_DESK_URL__';
@@ -13,6 +13,8 @@ const googleWindowMs=10*60*1000;
 const draftFields=['type','status','title','owner','due','priority','platform','scope','reference','build','source','evidence','notes'];
 const state={view:'Overview',user:null,workspaces:[],products:[],workspace:'',product:'',records:[],portfolio:[],detailFilter:'',load:0,loading:false,jiraReady:false};
 let authMode='',accessToken='',editRecord=null,editProduct='',makeType='',noticeTimer;
+let visibleRecords=75;
+const jiraImports=new Set(),jiraAutoStarted=new Set();
 
 function el(tag,text,cls) {const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;}
 function link(text,href) {const a=el('a',text);a.href=href;return a;}
@@ -247,36 +249,50 @@ async function chooseWorkspace(id){
  if(state.view==='Team')await loadMembers();
  if(state.view==='Portfolio')await loadPortfolio();
 }
+async function loadProductRecords(id,generation){
+ const records=new Map();let cursor='';
+ do {
+   const page=await req(path('products',id,'records')+'?page=1&after='+encodeURIComponent(cursor));
+   if(state.product!==id||state.load!==generation)return [];
+   for(const row of page.records)records.set(row.id,row);
+   if(page.next&&page.next<=cursor)throw new Error('The record list could not advance. Refresh to retry.');
+   cursor=page.next;
+ }while(cursor);
+ return [...records.values()].sort((a,b)=>(b.updated||'').localeCompare(a.updated||''));
+}
 async function chooseProduct(id){
  const generation=++state.load;
- state.product=id;state.records=[];state.loading=Boolean(id);
+ state.product=id;state.records=[];visibleRecords=75;state.loading=Boolean(id);
  resetKnowledge();
+ resetAiConnections();
  invalidateJira();
  local('product:'+state.workspace,id);
  render();
  try {
    if(!id)return;
-   const rows=await req(path('products',id,'records'));
+   const rows=await loadProductRecords(id,generation);
    if(state.load===generation)state.records=rows;
  }catch(e){if(state.load===generation)notice(err(e),true);}
  finally{if(state.load===generation){state.loading=false;render();}}
  if(state.load===generation&&id&&state.view==='Product Knowledge')await loadKnowledge().catch(e=>notice(err(e),true));
  if(state.load===generation&&id&&state.view==='Integrations')await loadJiraConnection().catch(e=>notice(err(e),true));
+ if(state.load===generation&&id&&state.view==='AI Manage')await loadAiConnections().catch(e=>notice(err(e),true));
 }
 async function refreshRecords(){
  if(!state.product||state.loading)return;
  const id=state.product,generation=state.load;
- const rows=await req(path('products',id,'records'));
+ const rows=await loadProductRecords(id,generation);
  if(state.product===id&&state.load===generation){state.records=rows;render();}
 }
 function navigate(view,filter=''){
- state.view=view;state.detailFilter=filter;
+ state.view=view;state.detailFilter=filter;visibleRecords=75;
  $('search').value='';
  options($('status-filter'),groups[view]||[],'All statuses');
  $('priority-filter').value='';
  render();
  if(view==='Product Knowledge')loadKnowledge().catch(e=>notice(err(e),true));
  if(view==='Integrations')loadJiraConnection().catch(e=>notice(err(e),true));
+ if(view==='AI Manage')loadAiConnections().catch(e=>notice(err(e),true));
  if(view==='Team')loadMembers().catch(e=>notice(err(e),true));
  if(view==='Portfolio')loadPortfolio().catch(e=>notice(err(e),true));
 }
@@ -293,13 +309,14 @@ function render(){
  $('navigation').replaceChildren(...Object.keys(views).map(name=>{
    const b=button(name,()=>navigate(name),'');if(name===state.view)b.setAttribute('aria-current','page');return b;
  }));
- const special=['Workflow Playbook','Team','Integrations','Portfolio','Product Knowledge'].includes(state.view);
+ const special=['Workflow Playbook','Team','Integrations','Portfolio','Product Knowledge','AI Manage'].includes(state.view);
  const ready=Boolean(state.product)&&!state.loading;
  switchSection('overview',state.view==='Overview'&&ready);
  switchSection('register',(state.view==='Overview'||Object.hasOwn(groups,state.view))&&ready);
  switchSection('reminder-tools',state.view==='Reminders'&&ready);
  switchSection('integrations',state.view==='Integrations'&&ready);
  switchSection('knowledge',state.view==='Product Knowledge'&&ready);
+ switchSection('ai-manage',state.view==='AI Manage'&&ready);
  switchSection('team',state.view==='Team'&&Boolean(state.workspace));
  switchSection('playbook',state.view==='Workflow Playbook');
  switchSection('portfolio',state.view==='Portfolio'&&Boolean(state.workspace)&&!state.loading);
@@ -351,7 +368,8 @@ function renderRows(){
  const filtered=rows();
  $('register-title').textContent=state.view==='Overview'?'Recent activity':state.detailFilter==='overdue'?'Overdue records':state.view;
  $('register-count').textContent=filtered.length+' record'+(filtered.length===1?'':'s')+(state.detailFilter?' in this view':'');
- const tr=filtered.map(r=>{
+ $('register-more').hidden=filtered.length<=visibleRecords;
+ const tr=filtered.slice(0,visibleRecords).map(r=>{
    const row=el('tr'),title=el('td'),p=el('td'),s=el('td'),d=el('td',dateFormat(r.due));
    title.append(button(r.title,()=>openRecord(r),'row-link'),el('small',[r.reference,r.scope,state.view==='Overview'||state.view==='Reminders'?r.type:''].filter(Boolean).join(' · ')));
    p.append(tag(r.priority));s.append(tag(r.status));
@@ -460,9 +478,11 @@ $('new-product').onclick=()=>openCreate('product');
 $('empty-action').onclick=()=>openCreate(state.workspace?'product':'workspace');
 $('new-record').onclick=()=>openRecord();
 $('refresh').onclick=()=>busy($('refresh'),async()=>{await loadWorkspaces();notice('Workspace refreshed.');});
-$('search').oninput=renderRows;
-$('status-filter').onchange=renderRows;
-$('priority-filter').onchange=renderRows;
+function filterRecords(){visibleRecords=75;renderRows();}
+$('search').oninput=filterRecords;
+$('status-filter').onchange=filterRecords;
+$('priority-filter').onchange=filterRecords;
+$('load-more-records').onclick=()=>{visibleRecords+=75;renderRows();};
 options($('priority-filter'),priorities,'All priorities');
 options($('status-filter'),[],'All statuses');
 $('sign-out').onclick=()=>busy($('sign-out'),async()=>{
@@ -529,13 +549,21 @@ function clearJiraPreview(){
  $('jira-results').hidden=true;
 }
 function invalidateJira(){
- state.jiraConnection=null;state.jiraLoaded=false;state.jiraEditing=false;
+ state.jiraConnection=null;state.jiraLoaded=false;state.jiraEditing=false;state.jiraProgress=null;
+ $('jira-import-status').textContent='';
  jiraForm.reset();clearJiraPreview();
 }
 function renderJiraConnection(){
  const connected=state.jiraConnection;
  $('jira-form').hidden=!isOwner()||!state.jiraLoaded||(Boolean(connected)&&!state.jiraEditing);
  $('jira-connected-actions').hidden=!isOwner()||!state.jiraLoaded||!connected||state.jiraEditing;
+ const running=jiraImports.has(state.product);
+ $('jira-import-all').disabled=running;
+ $('jira-restart').hidden=running||!state.jiraProgress||state.jiraProgress.complete;
+ $('jira-preview').disabled=running;
+ $('jira-reconnect').disabled=running;
+ $('jira-disconnect').disabled=running;
+ $('jira-import-all').textContent=running?'Importing…':state.jiraProgress?.complete?'Scan Jira for new issues':state.jiraProgress?'Resume import':'Import all issues';
  $('jira-connection-status').textContent=!isOwner()?'':!state.jiraLoaded?'Checking this product’s connection…':connected?
    'Connected as '+connected.email+' · '+connected.project+' · '+connected.site:'This product is not connected.';
 }
@@ -544,14 +572,51 @@ async function loadJiraConnection(){
  const id=state.product;
  const data=await req(path('products',id,'jira','connection'));
  if(state.product!==id)return;
- state.jiraConnection=data.connection;state.jiraLoaded=true;state.jiraEditing=false;
+ state.jiraConnection=data.connection;state.jiraProgress=data.progress||null;state.jiraLoaded=true;state.jiraEditing=false;
  if(data.connection){
    for(const name of ['site','project','email'])jiraForm.elements[name].value=data.connection[name]||'';
  }else{
    jiraForm.elements.site.value=product()?.jira_site||'';jiraForm.elements.project.value=product()?.jira_project||'';
  }
  renderJiraConnection();
+ if(data.connection&&!data.progress?.complete&&!jiraAutoStarted.has(id)){
+   jiraAutoStarted.add(id);
+   await runJiraImport(id);
+ }else if(data.progress){
+   $('jira-import-status').textContent=data.progress.scanned+' issues checked'+(data.progress.complete?' in the last import.':' so far. Resume the import to continue.');
+ }
 }
+async function runJiraImport(id,restart=false){
+ if(!id||jiraImports.has(id))return;
+ jiraImports.add(id);clearJiraPreview();renderJiraConnection();
+ let created=0,rounds=0;
+ try{
+   while(id===state.product&&rounds<200){
+     const result=await req(path('products',id,'jira','import-all'),'POST',rounds===0&&restart?{restart:true}:{});
+     if(id!==state.product)return;
+     rounds+=1;created+=result.created;
+     state.jiraProgress=result.progress;
+     $('jira-import-status').textContent=result.progress.complete
+       ?'Import complete: '+result.progress.scanned+' issues checked, '+created+' added in this run.'
+       :'Importing… '+result.progress.scanned+' issues checked.';
+     if(result.progress.complete){
+       await refreshRecords();
+       return;
+     }
+   }
+   if(id===state.product)$('jira-import-status').textContent='Progress saved. Resume import to keep going.';
+ }catch(e){
+   if(id===state.product){
+     $('jira-import-status').textContent='Import paused. '+err(e)+' You can resume without starting over.';
+     notice(err(e),true);
+   }
+ }finally{
+   jiraImports.delete(id);
+   if(id===state.product)renderJiraConnection();
+ }
+}
+$('jira-import-all').onclick=()=>runJiraImport(state.product,Boolean(state.jiraProgress?.complete));
+$('jira-restart').onclick=()=>runJiraImport(state.product,true);
 jiraForm.onsubmit=event=>{
  event.preventDefault();
  busy($('jira-connect'),async()=>{
@@ -559,8 +624,11 @@ jiraForm.onsubmit=event=>{
    try {
      const {connection}=await req(path('products',id,'jira','connection'),'POST',data);
      if(id!==state.product)return;
-     state.jiraConnection=connection;state.jiraEditing=false;clearJiraPreview();renderJiraConnection();
-     notice('Jira connected for this product.');
+     jiraForm.elements.token.value='';
+     state.jiraConnection=connection;state.jiraProgress=null;state.jiraEditing=false;clearJiraPreview();renderJiraConnection();
+     jiraAutoStarted.add(id);
+     notice('Jira connected. Importing the project.');
+     await runJiraImport(id);
    } finally {
      if(id===state.product)jiraForm.elements.token.value='';
    }
@@ -631,7 +699,7 @@ $('team-form').onsubmit=event=>{
 };
 setInterval(()=>{
  if(!document.hidden&&state.product&&!$('edit').open&&!$('create').open)refreshRecords().catch(()=>{});
-},20000);
+},60000);
 (async()=>{
  try {
    const {error,token,type,code}=readAuthReturn();
@@ -807,3 +875,77 @@ $('knowledge-file').onchange=async event=>{
  }catch(e){notice(err(e),true);}
 };
 resetKnowledge();
+
+const aiAccountForm=$('ai-account-form');
+let aiEdit=null;
+function resetAiEditor(){
+ aiEdit=null;
+ aiAccountForm.reset();
+ $('ai-account-title').textContent='Add an AI account';
+ $('ai-account-cancel').hidden=true;
+}
+function resetAiConnections(){
+ resetAiEditor();
+ $('ai-accounts').replaceChildren();
+ $('ai-manage-status').textContent='';
+ aiAccountForm.hidden=true;
+}
+async function loadAiConnections(){
+ const product=state.product;
+ if(!product)return;
+ $('ai-server-url').value=new URL('/mcp',location.origin).href;
+ if(!isOwner()){
+   $('ai-manage-status').textContent='The workspace owner manages AI access for this product.';
+   aiAccountForm.hidden=true;
+   return;
+ }
+ const entries=await req(path('products',product,'ai-connections'));
+ if(product!==state.product)return;
+ aiAccountForm.hidden=false;
+ $('ai-manage-status').textContent=entries.length
+   ?'These access rules apply only to this product. Sign in from the AI client to finish connecting.'
+   :'No accounts added. Once you add an account here, this list controls access to product knowledge.';
+ $('ai-accounts').replaceChildren(...entries.map(item=>{
+   const row=el('div',undefined,'mini-row ai-account-row'),details=el('div');
+   details.append(el('strong',item.name+' · '+item.provider));
+   details.append(el('small',item.email+' · '+(item.can_update?'Read and update':'Read only')));
+   details.append(el('small',!item.enabled?'Disabled':item.last_used_at?'Last account access '+new Date(item.last_used_at).toLocaleString():'Allowed · waiting for first access'));
+   const actions=el('div',undefined,'actions');
+   actions.append(button('Edit',()=>{
+     aiEdit=item.id;
+     $('ai-account-title').textContent='Edit AI account';
+     $('ai-account-cancel').hidden=false;
+     for(const field of ['name','provider','email'])aiAccountForm.elements[field].value=item[field];
+     aiAccountForm.elements.permission.value=item.can_update?'write':'read';
+     aiAccountForm.elements.enabled.checked=Boolean(item.enabled);
+     aiAccountForm.elements.name.focus();
+   }));
+   if(item.enabled){
+     const revoke=button('Disable',()=>busy(revoke,async()=>{
+       await req(path('products',product,'ai-connections',item.id),'DELETE',{});
+       if(product===state.product){resetAiEditor();await loadAiConnections();notice('AI access disabled.');}
+     }));
+     actions.append(revoke);
+   }
+   row.append(details,actions);
+   return row;
+ }));
+}
+aiAccountForm.onsubmit=event=>{
+ event.preventDefault();
+ busy($('ai-account-save'),async()=>{
+   const product=state.product,id=aiEdit;
+   const values=Object.fromEntries(new FormData(aiAccountForm));
+   const data={name:values.name,provider:values.provider,email:values.email,canUpdate:values.permission==='write',enabled:aiAccountForm.elements.enabled.checked};
+   const url=id?path('products',product,'ai-connections',id):path('products',product,'ai-connections');
+   await req(url,id?'PUT':'POST',data);
+   if(product===state.product){resetAiEditor();await loadAiConnections();notice('Access saved for this product.');}
+ });
+};
+$('ai-account-cancel').onclick=resetAiEditor;
+$('open-ai-manage').onclick=()=>navigate('AI Manage');
+$('ai-open-knowledge').onclick=()=>navigate('Product Knowledge');
+$('ai-copy-server').onclick=()=>busy($('ai-copy-server'),async()=>{
+ await navigator.clipboard.writeText($('ai-server-url').value);
+ notice('MCP URL copied.');
+});

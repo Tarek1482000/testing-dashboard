@@ -17,3 +17,8 @@ dialog{background:var(--paper);border:1px solid var(--line);border-radius:14px;p
 .check-row input{width:auto;flex:none}
 #knowledge-form textarea[name=content]{font-family:ui-monospace,monospace;font-size:.875rem;line-height:1.65}
 #jira-results{border:1px solid var(--line);border-radius:8px;margin:16px 0;padding:12px;min-width:0}
+.jira-preview-toolbar{margin:1px 0 10px}
+#jira-issues{max-height:min(36vh,20rem);overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;border-top:1px solid var(--line);padding:0 8px 0 3px}
+#jira-issues .jira-option{padding:6px 2px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.ai-account-row{flex-wrap:wrap;overflow-wrap:anywhere}
+#ai-server-url{margin-bottom:8px}

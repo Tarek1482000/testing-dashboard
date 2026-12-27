@@ -59,6 +59,7 @@
    <div class="register-head"><h2 id="register-title">Records</h2><div class="filters"><input type="search" id="search" aria-label="Search records" placeholder="Search records"><select id="status-filter" aria-label="Filter by status"></select><select id="priority-filter" aria-label="Filter by priority"></select><button class="secondary" id="export-register">CSV</button></div></div>
    <p class="muted register-count" id="register-count"></p>
    <div class="scroll"><table><thead><tr><th>Record</th><th>Owner</th><th>Priority</th><th>Status</th><th>Due</th></tr></thead><tbody id="record-rows"></tbody></table></div>
+   <div id="register-more" class="inset" hidden><button id="load-more-records" type="button" class="secondary">Show more records</button></div>
   </section>
   <section id="knowledge" hidden>
    <div class="insights integrations">
@@ -82,7 +83,7 @@
      <form id="knowledge-policy">
       <label class="check-row"><input type="checkbox" name="interval"> Allow a refresh every 48 hours</label>
       <label class="check-row"><input type="checkbox" name="onFeature"> Queue a refresh when a new feature is recorded</label>
-      <label>Connected AI account email <input name="assistantEmail" type="email" maxlength="254" placeholder="Optional if the connected account owns this workspace"></label>
+      <label>Default AI account email (used before adding profiles in AI Manage) <input name="assistantEmail" type="email" maxlength="254" placeholder="Optional if the connected account owns this workspace"></label>
       <div class="actions"><button type="submit" class="primary" id="knowledge-policy-save">Save permissions</button><button type="button" class="secondary" id="knowledge-request">Queue refresh now</button></div>
      </form>
      <p id="knowledge-policy-status" class="muted" role="status"></p>
@@ -104,7 +105,7 @@
   <section id="integrations" hidden>
    <div class="insights integrations">
     <section class="card inset">
-     <h2>Jira Cloud</h2><p class="muted">Connect a Jira account for this product, then preview and import selected issues. The connection uses read-only operations.</p>
+     <h2>Jira Cloud</h2><p class="muted">Connecting Jira imports all accessible issues for this project. You can also preview a short list or rescan for new issues.</p>
      <p id="jira-connection-status" class="muted" role="status"></p>
      <form id="jira-form" hidden>
       <label>Site URL<input name="site" type="url" placeholder="https://team.atlassian.net" required></label>
@@ -113,19 +114,50 @@
       <button class="primary" id="jira-connect">Connect Jira</button>
      </form>
      <div class="actions" id="jira-connected-actions" hidden>
+      <button type="button" class="primary" id="jira-import-all">Import all issues</button>
+      <button type="button" class="secondary" id="jira-restart" hidden>Restart scan</button>
       <button type="button" class="secondary" id="jira-preview">Preview issues</button>
       <button type="button" class="secondary" id="jira-reconnect">Change account</button>
       <button type="button" class="secondary" id="jira-disconnect">Disconnect</button>
      </div>
-     <fieldset id="jira-results" hidden><legend>Choose issues to import</legend><div id="jira-issues"></div><button class="primary" type="button" id="jira-import">Import selected</button></fieldset>
+     <p id="jira-import-status" class="muted" role="status"></p>
+     <fieldset id="jira-results" hidden><legend>Preview recent issues</legend><div class="actions jira-preview-toolbar"><button class="secondary" type="button" id="jira-import">Import selected</button><span class="muted" id="jira-preview-count"></span></div><div id="jira-issues" role="region" aria-label="Jira issue preview" tabindex="0"></div></fieldset>
      <p class="muted" id="jira-boundary"></p>
     </section>
     <section class="card inset">
      <h2>AI access</h2><p class="muted">Use the Release Desk read-only tools in Codex or ChatGPT when the Sites integration is available. The tools return only products and records you can access.</p>
      <p class="muted">Download a review file for Claude or another AI tool. Check its sharing rules before uploading it.</p>
-     <button class="secondary" id="ai-export">Download AI review file</button>
+     <div class="actions"><button class="secondary" id="ai-export">Download AI review file</button><button class="secondary" type="button" id="open-ai-manage">Manage AI accounts</button></div>
      <hr>
      <h2>Email reminders</h2><p class="muted">Calendar alerts and downloadable email drafts are available. Sending email requires a verified sender account or domain.</p>
+    </section>
+   </div>
+  </section>
+  <section id="ai-manage" hidden>
+   <div class="insights integrations">
+    <section class="card inset">
+     <h2>AI accounts for this product</h2>
+     <p class="muted">Authorize each verified account separately. A read-only account can open product knowledge. An update account can save a new version when refresh permissions allow it.</p>
+     <p id="ai-manage-status" class="muted" role="status"></p>
+     <div id="ai-accounts"></div>
+    </section>
+    <section class="card inset">
+     <h2 id="ai-account-title">Add an AI account</h2>
+     <form id="ai-account-form" hidden>
+      <label>Connection name<input name="name" maxlength="70" required placeholder="e.g. QA review"></label>
+      <div class="two-fields">
+       <label>AI client<select name="provider"><option>ChatGPT</option><option>Codex</option><option>Claude</option><option>Other MCP client</option></select></label>
+       <label>Access<select name="permission"><option value="read">Read only</option><option value="write">Read and update knowledge</option></select></label>
+      </div>
+      <label>Verified account email<input name="email" type="email" maxlength="254" required></label>
+      <label class="check-row"><input type="checkbox" name="enabled" checked> Enable this account</label>
+      <div class="actions"><button type="submit" class="primary" id="ai-account-save">Save access</button><button type="button" class="secondary" id="ai-account-cancel" hidden>Cancel edit</button></div>
+     </form>
+     <hr>
+     <h2>Open Release Desk in your AI client</h2>
+     <p class="muted">For ChatGPT or Codex, use the Release Desk connector. For Claude or another MCP client that supports the private Site sign-in, add the server URL. Sign in with the email allowed above. If the client cannot connect, use the downloadable handoff in Product Knowledge.</p>
+     <label>Release Desk MCP URL<input id="ai-server-url" type="url" readonly></label>
+     <div class="actions"><button type="button" class="secondary" id="ai-copy-server">Copy URL</button><button type="button" class="secondary" id="ai-open-knowledge">Open Product Knowledge</button></div>
     </section>
    </div>
   </section>

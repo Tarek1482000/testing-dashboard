@@ -196,7 +196,7 @@ function jiraConfig(input) {
   if(!/^[A-Z][A-Z0-9_]{1,24}$/.test(project)) fail('Enter a valid Jira project key.');
   return {site:site.origin,project};
 }
-async function fetchJira(input) {
+async function fetchJira(input,{bulk=false,cursor=null}={}) {
   const config=jiraConfig(input);
   const email=emailOf(input.email);
   const token=str(input.token,4096);
@@ -205,15 +205,63 @@ async function fetchJira(input) {
   const response=await fetch(config.site+'/rest/api/3/search/jql',{
     method:'POST',redirect:'error',signal:AbortSignal.timeout(12000),
     headers:{Authorization:authorization,Accept:'application/json','Content-Type':'application/json'},
-    body:JSON.stringify({jql:'project = '+config.project+' ORDER BY updated DESC',maxResults:50,fields:['summary','status','priority','issuetype','duedate']})
+    body:JSON.stringify({jql:'project = '+config.project+(bulk?' ORDER BY key ASC':' ORDER BY updated DESC'),maxResults:50,...(cursor?{nextPageToken:cursor}:{}),fields:['summary','status','priority','issuetype','duedate']})
   });
   if(!response.ok) fail(response.status===401||response.status===403?'Jira denied access. Verify the token and project permissions.':'Jira could not return the issue list. Check the site and project key.',422);
   const data=await response.json();
-  return (data.issues||[]).slice(0,50).map(issue=>({
+  if(!Array.isArray(data.issues))fail('Jira returned an invalid issue page.',502);
+  const issues = data.issues.map(issue=>({
     key:str(issue.key,50),title:str(issue.fields?.summary,180),status:str(issue.fields?.status?.name,65),
     category:str(issue.fields?.status?.statusCategory?.key,20),priority:str(issue.fields?.priority?.name,40),
     issueType:str(issue.fields?.issuetype?.name,40),due:str(issue.fields?.duedate,10)
   })).filter(issue=>issue.key&&issue.title);
+  if(!bulk)return issues;
+  const next=typeof data.nextPageToken==='string'?data.nextPageToken:null;
+  if((data.isLast===false&&!next)||(next&&next===cursor)||next?.length>16000)fail('Jira returned an invalid pagination token. Resume the import or start a fresh scan.',502);
+  return {issues,next:data.isLast===true?null:next};
+}
+function jiraIssueRecord(issue,config){
+  const data=record({type:'Issues',title:issue.title,reference:issue.key,notes:'Jira status at import: '+issue.status,due:issue.due,
+    source:config.site+'/browse/'+encodeURIComponent(issue.key),status:issue.category==='done'?'Closed':issue.category==='indeterminate'?'In progress':'Open',
+    priority:/highest|critical|blocker/i.test(issue.priority)?'Critical':/high/i.test(issue.priority)?'High':/low/i.test(issue.priority)?'Low':'Medium'});
+  return ['jira:'+new URL(config.site).hostname+':'+issue.key,JSON.stringify(data)];
+}
+function importSummary(row){
+  return row?{scanned:row.scanned,complete:Boolean(row.complete),updated:row.updated_at}:null;
+}
+async function bulkJiraPage(env,product,input) {
+  const saved=await db(env,'SELECT * FROM desk_jira_connections WHERE product_id=?',product.id).first();
+  if(!saved)fail('Connect Jira for this product first.',409);
+  let progress=await db(env,'SELECT * FROM desk_jira_imports WHERE product_id=? AND connection_version=?',product.id,saved.connected_at).first();
+  if(!progress||input.restart===true){
+    const fresh=uid(),now=new Date().toISOString();
+    const started=await db(env,`INSERT INTO desk_jira_imports(product_id,connection_version,revision,updated_at)
+      SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM desk_jira_connections WHERE product_id=? AND connected_at=?)
+      ON CONFLICT(product_id) DO UPDATE SET connection_version=excluded.connection_version,revision=excluded.revision,
+        cursor=NULL,scanned=0,complete=0,updated_at=excluded.updated_at
+      WHERE desk_jira_imports.connection_version<>excluded.connection_version OR desk_jira_imports.complete=1 OR ?=1`,
+      product.id,saved.connected_at,fresh,now,product.id,saved.connected_at,Number(input.restart===true)).run();
+    progress=await db(env,'SELECT * FROM desk_jira_imports WHERE product_id=? AND connection_version=?',product.id,saved.connected_at).first();
+    if(!started.meta.changes&&!progress)fail('The Jira connection changed. Reopen this product.',409);
+  }
+  if(progress.complete)return {progress:importSummary(progress),created:0};
+  const config=jiraConfig(saved),token=await openSealed(env,saved.sealed_token,'jira:'+product.id);
+  const {issues,next}=await fetchJira({...saved,token},{bulk:true,cursor:progress.cursor});
+  const now=new Date().toISOString();
+  const current=`EXISTS(SELECT 1 FROM desk_jira_imports i JOIN desk_jira_connections j ON j.product_id=i.product_id
+    WHERE i.product_id=? AND i.revision=? AND j.connected_at=i.connection_version)`;
+  const marker=[product.id,progress.revision];
+  const operations=issues.map(issue=>{
+    const [id,payload]=jiraIssueRecord(issue,config);
+    return db(env,'INSERT OR IGNORE INTO desk_records(id,product_id,revision,payload,updated_at) SELECT ?,?,?,?,? WHERE '+current,
+      id,product.id,uid(),payload,now,...marker);
+  });
+  operations.push(db(env,`UPDATE desk_jira_imports SET revision=?,cursor=?,scanned=scanned+?,complete=?,updated_at=?
+    WHERE product_id=? AND revision=? AND `+current,uid(),next,issues.length,Number(!next),now,...marker,...marker));
+  const finished=await env.DB.batch(operations);
+  const updated=await db(env,'SELECT * FROM desk_jira_imports WHERE product_id=? AND connection_version=?',product.id,saved.connected_at).first();
+  if(!updated)fail('The Jira connection changed. Reopen this product.',409);
+  return {progress:importSummary(updated),created:finished.slice(0,-1).reduce((n,result)=>n+result.meta.changes,0)};
 }
 async function body(request) {
   const text=await request.text();
@@ -269,9 +317,8 @@ async function saveKnowledge(env,product,user,input,assistant=false){
    const outcome=await env.DB.batch([
      db(env,insert+` AND EXISTS(SELECT 1 FROM desk_knowledge_policy k JOIN desk_products p ON p.id=k.product_id
        JOIN desk_workspaces w ON w.id=p.workspace_id WHERE k.product_id=? AND k.revision=?
-         AND (k.interval_enabled=1 OR k.feature_enabled=1)
-         AND ((k.assistant_email<>'' AND k.assistant_email=?) OR (k.assistant_email='' AND (w.owner_id=? OR w.owner_email=?))))`,
-       ...params,product.id,revision,user.email,user.id,user.email),
+         AND (k.interval_enabled=1 OR k.feature_enabled=1) AND `+aiScope(true)+')',
+       ...params,product.id,revision,...aiIdentity(user)),
      db(env,'UPDATE desk_knowledge_policy SET last_sync_at=?,feature_cursor=MAX(feature_cursor,?),requested=0,revision=? WHERE product_id=? AND revision=? AND changes()=1',now,cursor,uid(),product.id,revision)
    ]);
    if(!outcome[0].meta.changes)fail('Knowledge or consent changed. Load the latest version before writing.',409);
@@ -279,18 +326,33 @@ async function saveKnowledge(env,product,user,input,assistant=false){
  const current=await knowledgeState(env,product.id);
  return current.current;
 }
-async function connectedKnowledgeProduct(env,id,user){
+const aiProviders=['ChatGPT','Codex','Claude','Other MCP client'];
+function aiScope(write){
+ return `(EXISTS(SELECT 1 FROM desk_ai_connections c WHERE c.product_id=p.id AND c.email=? AND c.enabled=1 ${write?'AND c.can_update=1':''})
+    OR (NOT EXISTS(SELECT 1 FROM desk_ai_connections c WHERE c.product_id=p.id)
+        AND (k.interval_enabled=1 OR k.feature_enabled=1)
+        AND ((COALESCE(k.assistant_email,'')<>'' AND k.assistant_email=?)
+             OR (COALESCE(k.assistant_email,'')='' AND (w.owner_id=? OR w.owner_email=?)))))`;
+}
+const aiIdentity=user=>[user.email,user.email,user.id,user.email];
+async function connectedKnowledgeProduct(env,id,user,write=false){
  const product=await db(env,`SELECT p.* FROM desk_products p
-   JOIN desk_workspaces w ON w.id=p.workspace_id JOIN desk_knowledge_policy k ON k.product_id=p.id
-   WHERE p.id=? AND (k.interval_enabled=1 OR k.feature_enabled=1)
-     AND ((k.assistant_email<>'' AND k.assistant_email=?)
-          OR (k.assistant_email='' AND (w.owner_id=? OR w.owner_email=?)))`,id,user.email,user.id,user.email).first();
- if(!product)fail('This account has no AI access to this product.',403);
+   JOIN desk_workspaces w ON w.id=p.workspace_id LEFT JOIN desk_knowledge_policy k ON k.product_id=p.id
+   WHERE p.id=? AND `+aiScope(write),id,...aiIdentity(user)).first();
+ if(!product)fail('This AI account is not allowed to '+(write?'update':'read')+' this product.',403);
  return product;
+}
+function aiConnection(input){
+ const name=str(input.name,70), provider=str(input.provider,30), email=emailOf(input.email);
+ if(!name||!aiProviders.includes(provider)||!validEmail(email))fail('Enter a name, an AI client, and a verified account email.');
+ return {name,provider,email,canUpdate:input.canUpdate===true,enabled:input.enabled!==false};
+}
+async function recordAiUse(env,product,user){
+ await db(env,'UPDATE desk_ai_connections SET last_used_at=? WHERE product_id=? AND email=? AND enabled=1',
+   new Date().toISOString(),product.id,user.email).run();
 }
 async function knowledgeContext(env,product){
  const state=await knowledgeState(env,product.id);
- if(!state.policy.interval&&!state.policy.onFeature)fail('The workspace owner has not enabled AI access to product knowledge.',403);
  const [rows,features]=await Promise.all([
    list(db(env,'SELECT id,revision,payload,updated_at FROM desk_records WHERE product_id=? ORDER BY updated_at DESC LIMIT 100',product.id)),
    list(db(env,`SELECT f.seq,COALESCE(json_extract(r.payload,'$.title'),f.title) AS title,f.created_at
@@ -335,15 +397,16 @@ async function mcp(request,env) {
     } else if(input.params?.name==='list_due_knowledge_updates') {
       value=await list(db(env,`SELECT p.id,p.name,k.last_sync_at FROM desk_knowledge_policy k
         JOIN desk_products p ON p.id=k.product_id JOIN desk_workspaces w ON w.id=p.workspace_id
-        WHERE ((k.assistant_email<>'' AND k.assistant_email=?) OR (k.assistant_email='' AND (w.owner_id=? OR w.owner_email=?)))
-          AND (k.interval_enabled=1 OR k.feature_enabled=1)
+        WHERE `+aiScope(true)+` AND (k.interval_enabled=1 OR k.feature_enabled=1)
           AND (k.requested=1 OR (k.interval_enabled=1 AND (k.last_sync_at IS NULL OR k.last_sync_at<=?))
             OR (k.feature_enabled=1 AND EXISTS(SELECT 1 FROM desk_knowledge_features f WHERE f.product_id=p.id AND f.seq>k.feature_cursor)))
-        ORDER BY COALESCE(k.last_sync_at,'') LIMIT 20`,user.email,user.id,user.email,new Date(Date.now()-knowledgeInterval).toISOString()));
+        ORDER BY COALESCE(k.last_sync_at,'') LIMIT 20`,...aiIdentity(user),new Date(Date.now()-knowledgeInterval).toISOString()));
     } else if(['get_product_knowledge','save_product_knowledge_update'].includes(input.params?.name)) {
       const args=input.params.arguments||{};
-      const product=await connectedKnowledgeProduct(env,str(args.product_id,100),user);
-      value=input.params.name==='get_product_knowledge'?await knowledgeContext(env,product):await saveKnowledge(env,product,user,args,true);
+      const write=input.params.name==='save_product_knowledge_update';
+      const product=await connectedKnowledgeProduct(env,str(args.product_id,100),user,write);
+      value=write?await saveKnowledge(env,product,user,args,true):await knowledgeContext(env,product);
+      await recordAiUse(env,product,user);
     } else if(input.params?.name==='get_release_overview') {
       const product=await getProduct(env,str(input.params?.arguments?.product_id,100),user);
       const rows=await getRecords(env,product.id);
@@ -427,7 +490,37 @@ async function api(request,url,env) {
     }
   }
   if(route[0]==='products'&&route[1]) {
-    const product=await getProduct(env,route[1],user,route[2]==='jira');
+    const product=await getProduct(env,route[1],user,['jira','ai-connections'].includes(route[2]));
+    if(route[2]==='ai-connections'){
+      const fields='id,name,provider,email,can_update,enabled,last_used_at';
+      if(method==='GET'&&route.length===3){
+        return json(await list(db(env,'SELECT '+fields+' FROM desk_ai_connections WHERE product_id=? ORDER BY name COLLATE NOCASE',product.id)));
+      }
+      if(method==='POST'&&route.length===3){
+        const input=aiConnection(await body(request)),id=uid();
+        if(await db(env,'SELECT id FROM desk_ai_connections WHERE product_id=? AND name=?',product.id,input.name).first())fail('An AI connection already uses this name.',409);
+        const count=await db(env,'SELECT COUNT(*) AS count FROM desk_ai_connections WHERE product_id=?',product.id).first();
+        if(count.count>=30)fail('This product reached its AI connection limit.',409);
+        await env.DB.batch([
+          db(env,'INSERT INTO desk_ai_connections(id,product_id,name,provider,email,can_update,enabled) VALUES(?,?,?,?,?,?,?)',
+            id,product.id,input.name,input.provider,input.email,Number(input.canUpdate),Number(input.enabled)),
+          db(env,'UPDATE desk_knowledge_policy SET revision=? WHERE product_id=?',uid(),product.id)
+        ]);
+        return json({id},201);
+      }
+      if(['PUT','DELETE'].includes(method)&&route[3]){
+        const found=await db(env,'SELECT id,email FROM desk_ai_connections WHERE id=? AND product_id=?',route[3],product.id).first();
+        if(!found)fail('AI connection not found.',404);
+        const input=method==='PUT'?aiConnection(await body(request)):null;
+        if(input&&await db(env,'SELECT id FROM desk_ai_connections WHERE product_id=? AND name=? AND id<>?',product.id,input.name,found.id).first())fail('An AI connection already uses this name.',409);
+        const change=input
+          ?db(env,'UPDATE desk_ai_connections SET name=?,provider=?,email=?,can_update=?,enabled=?,last_used_at=CASE WHEN email=? THEN last_used_at ELSE NULL END WHERE id=? AND product_id=?',
+            input.name,input.provider,input.email,Number(input.canUpdate),Number(input.enabled),input.email,found.id,product.id)
+          :db(env,'UPDATE desk_ai_connections SET enabled=0 WHERE id=? AND product_id=?',found.id,product.id);
+        await env.DB.batch([change,db(env,'UPDATE desk_knowledge_policy SET revision=? WHERE product_id=?',uid(),product.id)]);
+        return json({ok:true});
+      }
+    }
     if(route[2]==='knowledge'){
       if(method==='GET'&&route.length===3){
         const state=await knowledgeState(env,product.id);
@@ -464,7 +557,13 @@ async function api(request,url,env) {
       }
     }
     if(route[2]==='records'){
-      if(method==='GET'&&route.length===3)return json(await getRecords(env,product.id));
+      if(method==='GET'&&route.length===3){
+        if(!url.searchParams.has('page'))return json(await getRecords(env,product.id));
+        const after=str(url.searchParams.get('after'),220);
+        const rows=await list(db(env,'SELECT id,revision,payload,updated_at FROM desk_records WHERE product_id=? AND id>? ORDER BY id LIMIT 501',product.id,after));
+        const page=rows.slice(0,500);
+        return json({records:page.map(unpack),next:rows.length>500?page.at(-1).id:null});
+      }
       if(method==='POST'&&route.length===3){
         const data=record(await body(request)),id=uid(),revision=uid(),now=new Date().toISOString();
         await enforceReleaseGate(env,product.id,data);
@@ -490,9 +589,12 @@ async function api(request,url,env) {
         return json({ok:true});
       }
     }
+    if(route[2]==='jira'&&route[3]==='import-all'&&method==='POST')return json(await bulkJiraPage(env,product,await body(request)));
     if(route[2]==='jira'&&route[3]==='connection'){
       if(method==='GET'){
-        return json({connection:await db(env,'SELECT site,project,email,connected_at FROM desk_jira_connections WHERE product_id=?',product.id).first()});
+        const connection=await db(env,'SELECT site,project,email,connected_at FROM desk_jira_connections WHERE product_id=?',product.id).first();
+        const progress=connection&&await db(env,'SELECT * FROM desk_jira_imports WHERE product_id=? AND connection_version=?',product.id,connection.connected_at).first();
+        return json({connection,progress:importSummary(progress)});
       }
       if(method==='POST'){
         const input=await body(request);
@@ -511,6 +613,7 @@ async function api(request,url,env) {
       }
       if(method==='DELETE'){
         await env.DB.batch([
+          db(env,'DELETE FROM desk_jira_imports WHERE product_id=?',product.id),
           db(env,'DELETE FROM desk_jira_connections WHERE product_id=?',product.id),
           db(env,"UPDATE desk_products SET jira_site='',jira_project='' WHERE id=?",product.id)
         ]);
@@ -530,10 +633,8 @@ async function api(request,url,env) {
       const selected=new Set(Array.isArray(input.keys)?input.keys.map(v=>str(v,50)):[]);
       const now=new Date().toISOString();
       const changes=issues.filter(issue=>selected.has(issue.key)).map(issue=>{
-        const data=record({type:'Issues',title:issue.title,reference:issue.key,notes:'Jira status at import: '+issue.status,due:issue.due,
-          source:config.site+'/browse/'+encodeURIComponent(issue.key),status:issue.category==='done'?'Closed':issue.category==='indeterminate'?'In progress':'Open',
-          priority:/highest|critical|blocker/i.test(issue.priority)?'Critical':/high/i.test(issue.priority)?'High':/low/i.test(issue.priority)?'Low':'Medium'});
-        return db(env,'INSERT OR IGNORE INTO desk_records(id,product_id,revision,payload,updated_at) VALUES(?,?,?,?,?)','jira:'+new URL(config.site).hostname+':'+issue.key,product.id,uid(),JSON.stringify(data),now);
+        const [id,payload]=jiraIssueRecord(issue,config);
+        return db(env,'INSERT OR IGNORE INTO desk_records(id,product_id,revision,payload,updated_at) VALUES(?,?,?,?,?)',id,product.id,uid(),payload,now);
       });
       const saved=await env.DB.batch([...changes,db(env,'UPDATE desk_products SET jira_site=?,jira_project=? WHERE id=?',config.site,config.project,product.id)]);
       return json({created:saved.slice(0,changes.length).reduce((n,item)=>n+item.meta.changes,0)});

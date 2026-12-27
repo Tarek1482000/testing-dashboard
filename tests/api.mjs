@@ -6,7 +6,7 @@ const bundle=await readFile('dist/server/index.js','utf8');
 const {default:worker}=await import('data:text/javascript;base64,'+Buffer.from(bundle).toString('base64'));
 const sqlite=new DatabaseSync(':memory:');
 sqlite.exec('PRAGMA foreign_keys=ON;');
-for(const name of ['0000_release_desk','0001_product_knowledge','0002_sessions_jira'])sqlite.exec(await readFile('drizzle/'+name+'.sql','utf8'));
+for(const name of ['0000_release_desk','0001_product_knowledge','0002_sessions_jira','0003_jira_bulk_import','0004_ai_connections'])sqlite.exec(await readFile('drizzle/'+name+'.sql','utf8'));
 const DB={
   prepare(query) {
     return {bind(...args) {
@@ -209,4 +209,83 @@ try {
   await hit(p+'/jira/preview',{method:'POST',data:{},status:409});
   assert.equal((await hit(otherJira)).connection.project,'MB');
 }finally {globalThis.fetch=realFetch;}
+const bulk=p+'/jira/import-all';
+await hit(bulk,{method:'POST',data:{},status:409});
+const existing=sqlite.prepare('SELECT COUNT(*) AS n FROM desk_records WHERE product_id=?').get(p1.id).n;
+try {
+ const calls=[];
+ let forceBroken=false;
+ const issue=n=>({key:'QA-'+n,fields:{summary:'Jira fixture '+n,status:{name:n%2?'Done':'Open',statusCategory:{key:n%2?'done':'new'}}}});
+ globalThis.fetch=async(url,options)=>{
+   assert.equal(url,'https://a.atlassian.net/rest/api/3/search/jql');
+   const input=JSON.parse(options.body);
+   calls.push(input);
+   if(!input.jql.includes('ORDER BY key ASC'))return Response.json({issues:[]});
+   if(forceBroken)return Response.json({issues:[],isLast:false});
+   if(!input.nextPageToken)return Response.json({issues:Array.from({length:50},(_,i)=>issue(i+1)),nextPageToken:'cursor-2',isLast:false});
+   if(input.nextPageToken==='cursor-2')return Response.json({issues:Array.from({length:50},(_,i)=>issue(i+51)),nextPageToken:'cursor-3',isLast:false});
+   assert.equal(input.nextPageToken,'cursor-3');
+   return Response.json({issues:[issue(101)],isLast:true});
+ };
+ const connection={site:'https://a.atlassian.net',project:'QA',email:owner.email,token:'fixture-bulk-token'};
+ await hit(jiraRoute,{method:'POST',data:connection});
+ await hit(bulk,{user:member,method:'POST',data:{},status:403});
+ const first=await hit(bulk,{method:'POST',data:{}});
+ assert.equal(first.progress.scanned,50);
+ assert.equal(first.progress.complete,false);
+ assert.equal(first.created,49,'The issue imported earlier is skipped');
+ assert.equal((await hit(jiraRoute)).progress.scanned,50);
+ assert.equal((await hit(bulk,{method:'POST',data:{}})).progress.scanned,100);
+ const last=await hit(bulk,{method:'POST',data:{}});
+ assert.equal(last.progress.scanned,101);
+ assert.equal(last.progress.complete,true);
+ assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM desk_records WHERE product_id=?').get(p1.id).n,existing+100);
+ const callCount=calls.length;
+ assert.equal((await hit(bulk,{method:'POST',data:{}})).created,0);
+ assert.equal(calls.length,callCount,'Completed scans are not restarted implicitly');
+ assert.equal((await hit(bulk,{method:'POST',data:{restart:true}})).created,0);
+ forceBroken=true;
+ await hit(bulk,{method:'POST',data:{},status:502});
+ assert.equal((await hit(jiraRoute)).progress.scanned,50,'Failed pages leave the cursor and count unchanged');
+ forceBroken=false;
+ assert.equal((await hit(bulk,{method:'POST',data:{}})).progress.scanned,100);
+ await hit(jiraRoute,{method:'DELETE',data:{}});
+ await hit(bulk,{method:'POST',data:{},status:409});
+ assert.equal((await hit(otherJira)).connection.project,'MB');
+}finally{globalThis.fetch=realFetch;}
+const filler=sqlite.prepare('INSERT INTO desk_records(id,product_id,revision,payload,updated_at) VALUES(?,?,?,?,?)');
+for(let i=0;i<1602;i++)filler.run('fixture-'+String(i).padStart(4,'0'),p2.id,'fixture-revision',JSON.stringify({type:'Issues',title:'Fixture '+i,status:'Open'}),'2026-01-01');
+let pageCursor='',total=0;
+do{
+ const page=await hit('/api/products/'+p2.id+'/records?page=1&after='+encodeURIComponent(pageCursor));
+ total+=page.records.length;
+ pageCursor=page.next;
+}while(pageCursor);
+assert.equal(total,1602,'The paginated register exposes records beyond the old 1,500 limit');
+const aiRoute=p+'/ai-connections',otherAi='/api/products/'+p2.id+'/ai-connections';
+await hit(aiRoute,{user:member,status:403});
+const claude={name:'QA reviewer',provider:'Claude',email:outsider.email,canUpdate:false,enabled:true};
+const codex={name:'Knowledge editor',provider:'Codex',email:member.email,canUpdate:true,enabled:true};
+const c=await hit(aiRoute,{method:'POST',data:claude,status:201});
+await hit(aiRoute,{method:'POST',data:codex,status:201});
+await hit(aiRoute,{method:'POST',data:claude,status:409});
+assert.equal((await hit(aiRoute)).length,2);
+assert.deepEqual(await hit(otherAi),[]);
+await hit('/api/workspaces',{user:outsider});
+await hit(p+'/records',{user:outsider,status:404});
+const canRead=asJSON(await knowledgeTool('get_product_knowledge',{product_id:p1.id},outsider));
+assert.equal(canRead.product.id,p1.id);
+assert.deepEqual(asJSON(await knowledgeTool('list_due_knowledge_updates',{},outsider)),[]);
+const updateData={...profile,product_id:p1.id,base_revision:canRead.base_revision,policy_revision:canRead.policy_revision,feature_cursor:canRead.feature_cursor};
+assert.equal((await knowledgeTool('save_product_knowledge_update',updateData,outsider)).isError,true);
+assert.equal((await knowledgeTool('get_product_knowledge',{product_id:p2.id},outsider)).isError,true);
+const connected=(await hit(aiRoute)).find(x=>x.id===c.id);
+assert(connected.last_used_at);
+assert.equal(asJSON(await knowledgeTool('list_due_knowledge_updates',{},member))[0].id,p1.id);
+const editorContext=asJSON(await knowledgeTool('get_product_knowledge',{product_id:p1.id},member));
+assert.equal(asJSON(await knowledgeTool('save_product_knowledge_update',{...updateData,base_revision:editorContext.base_revision,policy_revision:editorContext.policy_revision},member)).kind,'assistant');
+await hit(aiRoute+'/'+c.id,{method:'DELETE',data:{}});
+assert.equal((await knowledgeTool('get_product_knowledge',{product_id:p1.id},outsider)).isError,true);
+await hit(aiRoute+'/'+c.id,{method:'PUT',data:{...claude,email:'new@example.invalid'}});
+assert.equal((await hit(aiRoute)).find(item=>item.id===c.id).last_used_at,null);
 console.log('PASS '+passes+' HTTP cases and associated assertions');

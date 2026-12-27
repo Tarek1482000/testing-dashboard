@@ -698,11 +698,11 @@ function renderJiraConnection(){
  $('jira-connected-actions').hidden=!isOwner()||!state.jiraLoaded||!connected||state.jiraEditing;
  const running=jiraImports.has(state.product);
  $('jira-import-all').disabled=running;
- $('jira-restart').hidden=running||!state.jiraProgress||state.jiraProgress.complete;
+ $('jira-restart').hidden=running||!state.jiraProgress;
  $('jira-preview').disabled=running;
  $('jira-reconnect').disabled=running;
  $('jira-disconnect').disabled=running;
- $('jira-import-all').textContent=running?'Importing…':state.jiraProgress?.complete?'Scan Jira for new issues':state.jiraProgress?'Resume import':'Import all issues';
+ $('jira-import-all').textContent=running?'Importing…':state.jiraProgress?.complete?'Check for Jira updates':state.jiraProgress?'Resume import':'Import all issues';
  $('jira-connection-status').textContent=!isOwner()?'':!state.jiraLoaded?'Checking this product’s connection…':connected?
    'Connected as '+connected.email+' · '+connected.project+' · '+connected.site:'This product is not connected.';
 }
@@ -722,31 +722,47 @@ async function loadJiraConnection(){
    jiraAutoStarted.add(id);
    await runJiraImport(id);
  }else if(data.progress){
-   $('jira-import-status').textContent=data.progress.scanned+' issues checked'+(data.progress.complete?' in the last import.':' so far. Resume the import to continue.');
+   $('jira-import-status').textContent=jiraImportMessage(data.progress);
  }
 }
-async function runJiraImport(id,restart=false){
+function jiraImportMessage(progress){
+ const count=Number(progress.scanned||0).toLocaleString();
+ const added=Number(progress.added||0).toLocaleString()+(progress.legacy?' added since the import upgrade.':' added.');
+ return progress.complete
+   ?(progress.incremental?'Update check complete: ':'Import complete: ')+count+' issues checked, '+added
+   :count+' checked, '+added+' Progress saved.';
+}
+async function runJiraImport(id,mode='resume'){
  if(!id||jiraImports.has(id))return;
  jiraImports.add(id);clearJiraPreview();renderJiraConnection();
- let created=0,rounds=0;
+ let first=true,consecutivePauses=0;
  try{
-   while(id===state.product&&rounds<200){
-     const result=await req(path('products',id,'jira','import-all'),'POST',rounds===0&&restart?{restart:true}:{});
+   while(id===state.product){
+     const input=first&&mode==='full'?{restart:true}:first&&mode==='incremental'?{incremental:true}:{};
+     first=false;
+     const result=await req(path('products',id,'jira','import-all'),'POST',input);
      if(id!==state.product)return;
-     rounds+=1;created+=result.created;
+     const progressed=!state.jiraProgress||result.progress.scanned>state.jiraProgress.scanned;
      state.jiraProgress=result.progress;
-     $('jira-import-status').textContent=result.progress.complete
-       ?'Import complete: '+result.progress.scanned+' issues checked, '+created+' added in this run.'
-       :'Importing… '+result.progress.scanned+' issues checked.';
+     $('jira-import-status').textContent=(result.progress.complete?'':'Importing… ')+jiraImportMessage(result.progress);
      if(result.progress.complete){
        await refreshRecords();
        return;
      }
+     if(result.retryAfter){
+       consecutivePauses=progressed?1:consecutivePauses+1;
+       if(consecutivePauses>5)throw new Error('Jira is still temporarily unavailable.');
+       const seconds=Math.min(300,Math.max(1,Number(result.retryAfter)||5));
+       $('jira-import-status').textContent=jiraImportMessage(result.progress)+' Waiting for Jira. Retrying in '+seconds+' s.';
+       await new Promise(resolve=>setTimeout(resolve,seconds*1000));
+     }else{
+       consecutivePauses=0;
+       if(result.recoveredCursor)$('jira-import-status').textContent=jiraImportMessage(result.progress)+' Resuming from the last imported key.';
+     }
    }
-   if(id===state.product)$('jira-import-status').textContent='Progress saved. Resume import to keep going.';
  }catch(e){
    if(id===state.product){
-     $('jira-import-status').textContent='Import paused. '+err(e)+' You can resume without starting over.';
+     $('jira-import-status').textContent='Import paused. '+err(e)+(state.jiraProgress?' '+jiraImportMessage(state.jiraProgress):'');
      notice(err(e),true);
    }
  }finally{
@@ -754,8 +770,8 @@ async function runJiraImport(id,restart=false){
    if(id===state.product)renderJiraConnection();
  }
 }
-$('jira-import-all').onclick=()=>runJiraImport(state.product,Boolean(state.jiraProgress?.complete));
-$('jira-restart').onclick=()=>runJiraImport(state.product,true);
+$('jira-import-all').onclick=()=>runJiraImport(state.product,state.jiraProgress?.complete?'incremental':'resume');
+$('jira-restart').onclick=()=>runJiraImport(state.product,'full');
 jiraForm.onsubmit=event=>{
  event.preventDefault();
  busy($('jira-connect'),async()=>{
@@ -837,7 +853,7 @@ $('team-form').onsubmit=event=>{
  });
 };
 setInterval(()=>{
- if(!document.hidden&&state.product&&!$('edit').open&&!$('create').open)refreshRecords().catch(()=>{});
+ if(!document.hidden&&state.product&&!jiraImports.has(state.product)&&!$('edit').open&&!$('create').open)refreshRecords().catch(()=>{});
 },60000);
 (async()=>{
  try {

@@ -196,28 +196,52 @@ function jiraConfig(input) {
   if(!/^[A-Z][A-Z0-9_]{1,24}$/.test(project)) fail('Enter a valid Jira project key.');
   return {site:site.origin,project};
 }
-async function fetchJira(input,{bulk=false,cursor=null}={}) {
+const jiraKeyPattern=/^[A-Z][A-Z0-9_]*-[0-9]+$/;
+async function fetchJira(input,{bulk=false,cursor=null,pageSize=50,changedSince=null,afterKey=null,timeout=12000}={}) {
   const config=jiraConfig(input);
   const email=emailOf(input.email);
   const token=str(input.token,4096);
-  if(!validEmail(email)||!token) fail('Enter your Jira email and API token.');
+  if(!validEmail(email)||!token)fail('Enter your Jira email and API token.');
   const authorization='Basic '+btoa(String.fromCharCode(...new TextEncoder().encode(email+':'+token)));
-  const response=await fetch(config.site+'/rest/api/3/search/jql',{
-    method:'POST',redirect:'error',signal:AbortSignal.timeout(12000),
-    headers:{Authorization:authorization,Accept:'application/json','Content-Type':'application/json'},
-    body:JSON.stringify({jql:'project = '+config.project+(bulk?' ORDER BY key ASC':' ORDER BY updated DESC'),maxResults:50,...(cursor?{nextPageToken:cursor}:{}),fields:['summary','status','priority','issuetype','duedate','assignee']})
-  });
-  if(!response.ok) fail(response.status===401||response.status===403?'Jira denied access. Verify the token and project permissions.':'Jira could not return the issue list. Check the site and project key.',422);
+  const clauses=['project = '+config.project];
+  if(changedSince&&/^\d{4}-\d{2}-\d{2}$/.test(changedSince))clauses.push('updated >= "'+changedSince+'"');
+  if(afterKey&&jiraKeyPattern.test(afterKey))clauses.push('key > "'+afterKey+'"');
+  let response;
+  try{
+    response=await fetch(config.site+'/rest/api/3/search/jql',{
+      method:'POST',redirect:'error',signal:AbortSignal.timeout(timeout),
+      headers:{Authorization:authorization,Accept:'application/json','Content-Type':'application/json'},
+      body:JSON.stringify({jql:clauses.join(' AND ')+(bulk?' ORDER BY key ASC':' ORDER BY updated DESC'),
+        maxResults:pageSize,...(cursor?{nextPageToken:cursor}:{}),fields:['summary','status','priority','issuetype','duedate','assignee']})
+    });
+  }catch(error){
+    if(!bulk)throw error;
+    throw Object.assign(new Error('Jira temporarily did not respond.'),{retryAfter:3});
+  }
+  if(bulk&&response.status===429){
+    const raw=response.headers.get('retry-after');
+    const seconds=Number(raw)||Math.ceil((Date.parse(raw)-Date.now())/1000)||5;
+    throw Object.assign(new Error('Jira is temporarily rate limiting this import.'),{retryAfter:Math.min(300,Math.max(1,seconds))});
+  }
+  if(bulk&&response.status>=500)throw Object.assign(new Error('Jira is temporarily unavailable.'),{retryAfter:5});
+  if(!response.ok) {
+    if(bulk&&cursor&&response.status===400){
+      const problem=await response.json().catch(()=>null);
+      const message=JSON.stringify(problem||{});
+      if(/nextPageToken|page token/i.test(message))throw Object.assign(new Error('The Jira import cursor expired.'),{cursorExpired:true});
+    }
+    fail(response.status===401||response.status===403?'Jira denied access. Verify the token and project permissions.':'Jira could not return the issue list. Check the site and project key.',422);
+  }
   const data=await response.json();
   if(!Array.isArray(data.issues))fail('Jira returned an invalid issue page.',502);
-  const issues = data.issues.map(issue=>({
+  const issues=data.issues.map(issue=>({
     key:str(issue.key,50),title:str(issue.fields?.summary,180),status:str(issue.fields?.status?.name,65),
     category:str(issue.fields?.status?.statusCategory?.key,20),priority:str(issue.fields?.priority?.name,40),
     issueType:str(issue.fields?.issuetype?.name,40),assignee:str(issue.fields?.assignee?.displayName,100),due:str(issue.fields?.duedate,10)
-  })).filter(issue=>issue.key&&issue.title);
+  })).filter(issue=>jiraKeyPattern.test(issue.key)&&issue.title);
   if(!bulk)return issues;
   const next=typeof data.nextPageToken==='string'?data.nextPageToken:null;
-  if((data.isLast===false&&!next)||(next&&next===cursor)||next?.length>16000)fail('Jira returned an invalid pagination token. Resume the import or start a fresh scan.',502);
+  if((data.isLast===false&&!next)||(next&&next===cursor)||next?.length>16000)fail('Jira returned an invalid pagination token. Restart the scan if this persists.',502);
   return {issues,next:data.isLast===true?null:next};
 }
 function jiraIssueRecord(issue,config){
@@ -226,42 +250,91 @@ function jiraIssueRecord(issue,config){
     priority:/highest|critical|blocker/i.test(issue.priority)?'Critical':/high/i.test(issue.priority)?'High':/low/i.test(issue.priority)?'Low':'Medium'});
   return ['jira:'+new URL(config.site).hostname+':'+issue.key,JSON.stringify({...data,jiraStatus:issue.status,jiraType:issue.issueType})];
 }
+const jiraImportPageSize=200;
+const jiraImportPagesPerRequest=8;
+const jiraImportTimeBudget=10000;
 function importSummary(row){
-  return row?{scanned:row.scanned,complete:Boolean(row.complete),updated:row.updated_at}:null;
+  return row?{scanned:row.scanned,added:row.added,complete:Boolean(row.complete),incremental:Boolean(row.changed_since),legacy:row.page_size===50,updated:row.updated_at}:null;
+}
+const importProgress=(env,id,connection)=>db(env,'SELECT * FROM desk_jira_imports WHERE product_id=? AND connection_version=?',id,connection).first();
+function jiraOverlapDate(watermark){
+  const time=Date.parse(watermark);
+  return Number.isFinite(time)?new Date(time-2*24*60*60*1000).toISOString().slice(0,10):null;
 }
 async function bulkJiraPage(env,product,input) {
   const saved=await db(env,'SELECT * FROM desk_jira_connections WHERE product_id=?',product.id).first();
   if(!saved)fail('Connect Jira for this product first.',409);
-  let progress=await db(env,'SELECT * FROM desk_jira_imports WHERE product_id=? AND connection_version=?',product.id,saved.connected_at).first();
-  if(!progress||input.restart===true){
-    const fresh=uid(),now=new Date().toISOString();
-    const started=await db(env,`INSERT INTO desk_jira_imports(product_id,connection_version,revision,updated_at)
-      SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM desk_jira_connections WHERE product_id=? AND connected_at=?)
+  const currentConnection=saved.connected_at;
+  let progress=await importProgress(env,product.id,currentConnection);
+  if(!progress||input.restart===true||input.incremental===true&&progress.complete){
+    const now=new Date().toISOString();
+    const watermark=progress?.completed_watermark||(progress?.complete?(progress.started_at||currentConnection):null);
+    const since=input.incremental===true?jiraOverlapDate(watermark):null;
+    const started=await db(env,`INSERT INTO desk_jira_imports(product_id,connection_version,revision,updated_at,started_at,completed_watermark,changed_since,page_size)
+      SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM desk_jira_connections WHERE product_id=? AND connected_at=?)
       ON CONFLICT(product_id) DO UPDATE SET connection_version=excluded.connection_version,revision=excluded.revision,
-        cursor=NULL,scanned=0,complete=0,updated_at=excluded.updated_at
-      WHERE desk_jira_imports.connection_version<>excluded.connection_version OR desk_jira_imports.complete=1 OR ?=1`,
-      product.id,saved.connected_at,fresh,now,product.id,saved.connected_at,Number(input.restart===true)).run();
-    progress=await db(env,'SELECT * FROM desk_jira_imports WHERE product_id=? AND connection_version=?',product.id,saved.connected_at).first();
+        cursor=NULL,scanned=0,added=0,complete=0,updated_at=excluded.updated_at,started_at=excluded.started_at,
+        completed_watermark=excluded.completed_watermark,changed_since=excluded.changed_since,last_issue_key=NULL,query_after_key=NULL,page_size=excluded.page_size
+      WHERE desk_jira_imports.connection_version<>excluded.connection_version OR desk_jira_imports.revision=?`,
+      product.id,currentConnection,uid(),now,now,watermark,since,jiraImportPageSize,product.id,currentConnection,progress?.revision||'').run();
+    progress=await importProgress(env,product.id,currentConnection);
     if(!started.meta.changes&&!progress)fail('The Jira connection changed. Reopen this product.',409);
   }
   if(progress.complete)return {progress:importSummary(progress),created:0};
   const config=jiraConfig(saved),token=await openSealed(env,saved.sealed_token,'jira:'+product.id);
-  const {issues,next}=await fetchJira({...saved,token},{bulk:true,cursor:progress.cursor});
-  const now=new Date().toISOString();
-  const current=`EXISTS(SELECT 1 FROM desk_jira_imports i JOIN desk_jira_connections j ON j.product_id=i.product_id
-    WHERE i.product_id=? AND i.revision=? AND j.connected_at=i.connection_version)`;
-  const marker=[product.id,progress.revision];
-  const operations=issues.map(issue=>{
-    const [id,payload]=jiraIssueRecord(issue,config);
-    return db(env,'INSERT OR IGNORE INTO desk_records(id,product_id,revision,payload,updated_at) SELECT ?,?,?,?,? WHERE '+current,
-      id,product.id,uid(),payload,now,...marker);
-  });
-  operations.push(db(env,`UPDATE desk_jira_imports SET revision=?,cursor=?,scanned=scanned+?,complete=?,updated_at=?
-    WHERE product_id=? AND revision=? AND `+current,uid(),next,issues.length,Number(!next),now,...marker,...marker));
-  const finished=await env.DB.batch(operations);
-  const updated=await db(env,'SELECT * FROM desk_jira_imports WHERE product_id=? AND connection_version=?',product.id,saved.connected_at).first();
-  if(!updated)fail('The Jira connection changed. Reopen this product.',409);
-  return {progress:importSummary(updated),created:finished.slice(0,-1).reduce((n,result)=>n+result.meta.changes,0)};
+  const deadline=Date.now()+jiraImportTimeBudget;
+  let created=0,processed=0;
+  const seen=new Set();
+  while(processed<jiraImportPagesPerRequest&&(processed===0||Date.now()+1000<deadline)){
+    const marker=[product.id,progress.revision];
+    const current=`EXISTS(SELECT 1 FROM desk_jira_imports i JOIN desk_jira_connections j ON j.product_id=i.product_id
+      WHERE i.product_id=? AND i.revision=? AND j.connected_at=i.connection_version)`;
+    let page;
+    try{
+      page=await fetchJira({...saved,token},{bulk:true,cursor:progress.cursor,pageSize:progress.page_size,
+        changedSince:progress.changed_since,afterKey:progress.query_after_key,
+        timeout:Math.max(1000,Math.min(7000,deadline-Date.now()))});
+    }catch(error){
+      if(error.retryAfter)return {progress:importSummary(progress),created,retryAfter:error.retryAfter};
+      if(error.cursorExpired&&progress.last_issue_key){
+        const reset=await db(env,'UPDATE desk_jira_imports SET revision=?,cursor=NULL,query_after_key=last_issue_key WHERE product_id=? AND revision=? AND '+current,
+          uid(),...marker,...marker).run();
+        const latest=await importProgress(env,product.id,currentConnection);
+        if(!latest)fail('The Jira connection changed. Reopen this product.',409);
+        return {progress:importSummary(latest),created,...(reset.meta.changes?{recoveredCursor:true}:{})};
+      }
+      if(error.cursorExpired)fail('Jira expired an older import cursor. Use Import entire project to start a new scan. Existing records will be kept.',409);
+      throw error;
+    }
+    const {issues,next}=page;
+    if(next&&seen.has(next))fail('Jira repeated an import page. Restart the scan if this persists.',502);
+    if(next)seen.add(next);
+    const now=new Date().toISOString(),revision=uid();
+    const records=issues.map(issue=>jiraIssueRecord(issue,config));
+    const operations=[
+      db(env,`INSERT OR IGNORE INTO desk_records(id,product_id,revision,payload,updated_at)
+        SELECT json_extract(row.value,'$[0]'),?,?,json_extract(row.value,'$[1]'),? FROM json_each(?) row WHERE `+current,
+        product.id,revision,now,JSON.stringify(records),...marker),
+      db(env,`UPDATE desk_jira_imports SET revision=?,cursor=?,scanned=scanned+?,added=added+changes(),complete=?,updated_at=?,
+        last_issue_key=?,started_at=COALESCE(started_at,?),
+        completed_watermark=CASE WHEN ?=1 THEN COALESCE(started_at,?) ELSE completed_watermark END
+        WHERE product_id=? AND revision=? AND `+current,
+        revision,next,issues.length,Number(!next),now,issues.at(-1)?.key||progress.last_issue_key,currentConnection,
+        Number(!next),currentConnection,...marker,...marker)
+    ];
+    const [inserts,checkpoint]=await env.DB.batch(operations);
+    if(!checkpoint.meta.changes){
+      const latest=await importProgress(env,product.id,currentConnection);
+      if(!latest)fail('The Jira connection changed. Reopen this product.',409);
+      return {progress:importSummary(latest),created};
+    }
+    const added=inserts.meta.changes;
+    created+=added;processed+=1;
+    progress={...progress,revision,cursor:next,scanned:progress.scanned+issues.length,added:progress.added+added,complete:!next,
+      updated_at:now,last_issue_key:issues.at(-1)?.key||progress.last_issue_key,started_at:progress.started_at||currentConnection};
+    if(progress.complete)break;
+  }
+  return {progress:importSummary(progress),created};
 }
 async function body(request) {
   const text=await request.text();

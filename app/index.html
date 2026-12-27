@@ -157,7 +157,7 @@
   <section id="integrations" hidden>
    <div class="insights integrations">
     <section class="card inset">
-     <h2>Jira Cloud</h2><p class="muted">Connecting Jira imports all accessible issues for this project. You can also preview a short list or rescan for new issues.</p>
+     <h2>Jira Cloud</h2><p class="muted">Connecting Jira imports all accessible issues for this project. Once the initial import finishes, check Jira for new or recently changed issues.</p>
      <p id="jira-connection-status" class="muted" role="status"></p>
      <form id="jira-form" hidden>
       <label>Site URL<input name="site" type="url" placeholder="https://team.atlassian.net" required></label>
@@ -167,12 +167,13 @@
      </form>
      <div class="actions" id="jira-connected-actions" hidden>
       <button type="button" class="primary" id="jira-import-all">Import all issues</button>
-      <button type="button" class="secondary" id="jira-restart" hidden>Restart scan</button>
+      <button type="button" class="secondary" id="jira-restart" hidden>Import entire project</button>
       <button type="button" class="secondary" id="jira-preview">Preview issues</button>
       <button type="button" class="secondary" id="jira-reconnect">Change account</button>
       <button type="button" class="secondary" id="jira-disconnect">Disconnect</button>
      </div>
      <p id="jira-import-status" class="muted" role="status"></p>
+     <p class="muted">You can use other sections during the import. If you leave the product or close the tab, reopen Integrations to resume.</p>
      <fieldset id="jira-results" hidden><legend>Preview recent issues</legend><div class="actions jira-preview-toolbar"><button class="secondary" type="button" id="jira-import">Import selected</button><span class="muted" id="jira-preview-count"></span></div><div id="jira-issues" role="region" aria-label="Jira issue preview" tabindex="0"></div></fieldset>
      <p class="muted" id="jira-boundary"></p>
     </section>

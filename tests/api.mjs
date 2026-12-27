@@ -6,7 +6,7 @@ const bundle=await readFile('dist/server/index.js','utf8');
 const {default:worker}=await import('data:text/javascript;base64,'+Buffer.from(bundle).toString('base64'));
 const sqlite=new DatabaseSync(':memory:');
 sqlite.exec('PRAGMA foreign_keys=ON;');
-for(const name of ['0000_release_desk','0001_product_knowledge','0002_sessions_jira','0003_jira_bulk_import','0004_ai_connections'])sqlite.exec(await readFile('drizzle/'+name+'.sql','utf8'));
+for(const name of ['0000_release_desk','0001_product_knowledge','0002_sessions_jira','0003_jira_bulk_import','0004_ai_connections','0005_jira_import_windows'])sqlite.exec(await readFile('drizzle/'+name+'.sql','utf8'));
 const DB={
   prepare(query) {
     return {bind(...args) {
@@ -220,46 +220,108 @@ try {
 const bulk=p+'/jira/import-all';
 await hit(bulk,{method:'POST',data:{},status:409});
 const existing=sqlite.prepare('SELECT COUNT(*) AS n FROM desk_records WHERE product_id=?').get(p1.id).n;
+const bulkIssue=n=>({key:'QA-'+n,fields:{summary:'Jira fixture '+n,status:{name:n%2?'Done':'Open',statusCategory:{key:n%2?'done':'new'}}}});
+const bulkConnection={site:'https://a.atlassian.net',project:'QA',email:owner.email,token:'fixture-bulk-token'};
 try {
  const calls=[];
- let forceBroken=false;
- const issue=n=>({key:'QA-'+n,fields:{summary:'Jira fixture '+n,status:{name:n%2?'Done':'Open',statusCategory:{key:n%2?'done':'new'}}}});
+ let limited=true,expire=false,malformed=false;
  globalThis.fetch=async(url,options)=>{
    assert.equal(url,'https://a.atlassian.net/rest/api/3/search/jql');
    const input=JSON.parse(options.body);
    calls.push(input);
    if(!input.jql.includes('ORDER BY key ASC'))return Response.json({issues:[]});
-   if(forceBroken)return Response.json({issues:[],isLast:false});
-   if(!input.nextPageToken)return Response.json({issues:Array.from({length:50},(_,i)=>issue(i+1)),nextPageToken:'cursor-2',isLast:false});
-   if(input.nextPageToken==='cursor-2')return Response.json({issues:Array.from({length:50},(_,i)=>issue(i+51)),nextPageToken:'cursor-3',isLast:false});
-   assert.equal(input.nextPageToken,'cursor-3');
-   return Response.json({issues:[issue(101)],isLast:true});
+   assert.equal(input.maxResults,200);
+   if(malformed)return Response.json({issues:[],isLast:false});
+   if(input.jql.includes('updated >=')){
+     assert.match(input.jql,/updated >= "\d{4}-\d{2}-\d{2}"/);
+     assert.equal(input.nextPageToken,undefined);
+     return Response.json({issues:[bulkIssue(101),bulkIssue(102)],isLast:true});
+   }
+   if(input.nextPageToken==='cursor-2'&&limited)return new Response('',{status:429,headers:{'Retry-After':'2'}});
+   if(input.nextPageToken==='cursor-2'&&expire)return Response.json({errorMessages:['Invalid nextPageToken']},{status:400});
+   if(input.nextPageToken==='cursor-3'){
+     assert.match(input.jql,/key > "QA-50"/);
+     return Response.json({issues:[bulkIssue(101)],isLast:true});
+   }
+   if(input.jql.includes('key > "QA-50"'))return Response.json({issues:Array.from({length:50},(_,i)=>bulkIssue(i+51)),nextPageToken:'cursor-3',isLast:false});
+   return Response.json({issues:Array.from({length:50},(_,i)=>bulkIssue(i+1)),nextPageToken:'cursor-2',isLast:false});
  };
- const connection={site:'https://a.atlassian.net',project:'QA',email:owner.email,token:'fixture-bulk-token'};
- await hit(jiraRoute,{method:'POST',data:connection});
+ await hit(jiraRoute,{method:'POST',data:bulkConnection});
  await hit(bulk,{user:member,method:'POST',data:{},status:403});
  const first=await hit(bulk,{method:'POST',data:{}});
  assert.equal(first.progress.scanned,50);
  assert.equal(first.progress.complete,false);
- assert.equal(first.created,49,'The issue imported earlier is skipped');
+ assert.equal(first.progress.added,49,'The issue imported earlier is skipped');
+ assert.equal(first.retryAfter,2);
  assert.equal((await hit(jiraRoute)).progress.scanned,50);
- assert.equal((await hit(bulk,{method:'POST',data:{}})).progress.scanned,100);
- const last=await hit(bulk,{method:'POST',data:{}});
- assert.equal(last.progress.scanned,101);
- assert.equal(last.progress.complete,true);
+ limited=false;expire=true;
+ assert.equal((await hit(bulk,{method:'POST',data:{}})).recoveredCursor,true);
+ const final=await hit(bulk,{method:'POST',data:{}});
+ assert.equal(final.progress.scanned,101);
+ assert.equal(final.progress.complete,true);
+ assert.equal(final.progress.added,100);
  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM desk_records WHERE product_id=?').get(p1.id).n,existing+100);
  const callCount=calls.length;
  assert.equal((await hit(bulk,{method:'POST',data:{}})).created,0);
  assert.equal(calls.length,callCount,'Completed scans are not restarted implicitly');
- assert.equal((await hit(bulk,{method:'POST',data:{restart:true}})).created,0);
- forceBroken=true;
- await hit(bulk,{method:'POST',data:{},status:502});
- assert.equal((await hit(jiraRoute)).progress.scanned,50,'Failed pages leave the cursor and count unchanged');
- forceBroken=false;
- assert.equal((await hit(bulk,{method:'POST',data:{}})).progress.scanned,100);
+ const incremental=await hit(bulk,{method:'POST',data:{incremental:true}});
+ assert.equal(incremental.progress.incremental,true);
+ assert.equal(incremental.progress.scanned,2);
+ assert.equal(incremental.progress.added,1);
+ assert.equal(incremental.progress.complete,true);
+ malformed=true;
+ await hit(bulk,{method:'POST',data:{restart:true},status:502});
+ assert.equal((await hit(jiraRoute)).progress.scanned,0,'Invalid pagination leaves the checkpoint unchanged');
  await hit(jiraRoute,{method:'DELETE',data:{}});
  await hit(bulk,{method:'POST',data:{},status:409});
  assert.equal((await hit(otherJira)).connection.project,'MB');
+}finally{globalThis.fetch=realFetch;}
+const scaleProduct=await hit(base+'/products',{method:'POST',data:{name:'Scale fixture'},status:201});
+try{
+ let upstreamPages=0,portalRequests=0;
+ globalThis.fetch=async(_url,options)=>{
+   const request=JSON.parse(options.body);
+   if(!request.jql.includes('ORDER BY key ASC'))return Response.json({issues:[]});
+   upstreamPages+=1;
+   const first=Number(request.nextPageToken||0),next=Math.min(10000,first+request.maxResults);
+   return Response.json({issues:Array.from({length:next-first},(_,i)=>bulkIssue(first+i+1)),isLast:next===10000,
+     ...(next<10000?{nextPageToken:String(next)}:{})});
+ };
+ const scaleBase='/api/products/'+scaleProduct.id+'/jira';
+ await hit(scaleBase+'/connection',{method:'POST',data:bulkConnection});
+ let scale;
+ do{
+   scale=await hit(scaleBase+'/import-all',{method:'POST',data:{}});
+   portalRequests+=1;
+ }while(!scale.progress.complete&&portalRequests<12);
+ assert.equal(scale.progress.scanned,10000);
+ assert.equal(scale.progress.added,10000);
+ assert.equal(upstreamPages,50);
+ assert.equal(portalRequests,7);
+ const count=sqlite.prepare('SELECT COUNT(*) AS n FROM desk_records WHERE product_id=?').get(scaleProduct.id);
+ assert.equal(count.n,10000);
+ console.log('PASS 10,000 Jira fixtures in '+portalRequests+' portal requests and '+upstreamPages+' Jira pages');
+}finally{globalThis.fetch=realFetch;}
+const legacyProduct=await hit(base+'/products',{method:'POST',data:{name:'Legacy import fixture'},status:201});
+try{
+ const prefix='/api/products/'+legacyProduct.id+'/jira';
+ globalThis.fetch=async()=>Response.json({issues:[]});
+ await hit(prefix+'/connection',{method:'POST',data:bulkConnection});
+ const savedConnection=sqlite.prepare('SELECT connected_at FROM desk_jira_connections WHERE product_id=?').get(legacyProduct.id);
+ sqlite.prepare('INSERT INTO desk_jira_imports(product_id,connection_version,revision,cursor,scanned,complete,updated_at) VALUES(?,?,?,?,?,?,?)')
+   .run(legacyProduct.id,savedConnection.connected_at,'legacy-checkpoint','original-cursor',1150,0,savedConnection.connected_at);
+ globalThis.fetch=async(_url,options)=>{
+   const request=JSON.parse(options.body);
+   assert.equal(request.jql,'project = QA ORDER BY key ASC');
+   assert.equal(request.maxResults,50);
+   assert.equal(request.nextPageToken,'original-cursor');
+   return Response.json({issues:[bulkIssue(1151)],isLast:true});
+ };
+ const resumed=await hit(prefix+'/import-all',{method:'POST',data:{}});
+ assert.equal(resumed.progress.scanned,1151);
+ assert.equal(resumed.progress.added,1);
+ assert.equal(resumed.progress.complete,true);
+ assert.equal(resumed.progress.legacy,true);
 }finally{globalThis.fetch=realFetch;}
 const filler=sqlite.prepare('INSERT INTO desk_records(id,product_id,revision,payload,updated_at) VALUES(?,?,?,?,?)');
 for(let i=0;i<1602;i++)filler.run('fixture-'+String(i).padStart(4,'0'),p2.id,'fixture-revision',JSON.stringify({type:'Issues',title:'Fixture '+i,status:'Open'}),'2026-01-01');

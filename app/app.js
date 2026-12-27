@@ -20,6 +20,9 @@ function el(tag,text,cls) {const n=document.createElement(tag);if(text!==undefin
 function link(text,href) {const a=el('a',text);a.href=href;return a;}
 function button(text,run,cls='secondary') {const b=el('button',text,cls);b.type='button';b.onclick=run;return b;}
 function options(select,items,label) {select.replaceChildren(...(label?[new Option(label,'')]:[]),...items.map(item=>typeof item==='string'?new Option(item,item):new Option(item.name,item.id)));}
+const navButtons=Object.fromEntries(Object.keys(views).map(name=>[name,button(name,()=>navigate(name),'')]));
+$('navigation').append(...Object.values(navButtons));
+navButtons[state.view].setAttribute('aria-current','page');
 function notice(message,error=false) {
  const output=$('feedback');clearTimeout(noticeTimer);
  output.textContent=message;output.classList.toggle('error',error);output.hidden=!message;
@@ -286,16 +289,18 @@ async function refreshRecords(){
  if(state.product===id&&state.load===generation){state.records=rows;render();}
 }
 function navigate(view,filter=''){
+ if(view!==state.view){
+   navButtons[state.view].removeAttribute('aria-current');
+   navButtons[view].setAttribute('aria-current','page');
+ }
  state.view=view;state.detailFilter=filter;
  resetRegisterFilters();
  if(view==='Portfolio')resetPortfolioFilters();
  render();
+ if(document.scrollingElement?.scrollTop)document.scrollingElement.scrollTop=0;
  if(view==='Product Knowledge')loadKnowledge().catch(e=>notice(err(e),true));
  if(view==='Integrations')loadJiraConnection().catch(e=>notice(err(e),true));
- if(view==='AI Manage'){
-   $('view-title').scrollIntoView?.({block:'start'});
-   loadAiConnections().catch(e=>notice(err(e),true));
- }
+ if(view==='AI Manage')loadAiConnections().catch(e=>notice(err(e),true));
  if(view==='Team')loadMembers().catch(e=>notice(err(e),true));
  if(view==='Portfolio')loadPortfolio().catch(e=>notice(err(e),true));
 }
@@ -309,13 +314,10 @@ function render(){
  $('breadcrumb').textContent=[workspace()?.name,product()?.name].filter(Boolean).join(' / ')||'Workspace';
  $('view-title').textContent=state.view;
  $('view-description').textContent=views[state.view];
- $('navigation').replaceChildren(...Object.keys(views).map(name=>{
-   const b=button(name,()=>navigate(name),'');if(name===state.view)b.setAttribute('aria-current','page');return b;
- }));
- const special=['Workflow Playbook','Team','Integrations','Portfolio','Product Knowledge','AI Manage'].includes(state.view);
  const ready=Boolean(state.product)&&!state.loading;
+ const showRegister=ready&&(state.view==='Overview'||Object.hasOwn(groups,state.view));
  switchSection('overview',state.view==='Overview'&&ready);
- switchSection('register',(state.view==='Overview'||Object.hasOwn(groups,state.view))&&ready);
+ switchSection('register',showRegister);
  switchSection('reminder-tools',state.view==='Reminders'&&ready);
  switchSection('integrations',state.view==='Integrations'&&ready);
  switchSection('knowledge',state.view==='Product Knowledge'&&ready);
@@ -333,10 +335,8 @@ function render(){
  if(state.view==='Portfolio')renderPortfolio();
  renderJiraConnection();
  $('jira-boundary').textContent=isOwner()?'Read-only Jira connection. Import adds new records and leaves existing records unchanged.':'Only the workspace owner can import Jira issues.';
- if(ready){
-   renderOverview();
-   if(!special)renderRows();
- }
+ if(ready&&state.view==='Overview')renderOverview();
+ if(showRegister)renderRows();
 }
 function metric(label,value,next,filter){const b=button('',()=>navigate(next,filter),'card metric');b.append(el('span',label),el('strong',value));return b;}
 function mini(items,caption,make){

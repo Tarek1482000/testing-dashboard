@@ -13,7 +13,7 @@ const googleWindowMs=10*60*1000;
 const draftFields=['type','status','title','owner','due','priority','platform','scope','reference','build','source','evidence','notes'];
 const state={view:'Overview',user:null,workspaces:[],products:[],workspace:'',product:'',records:[],portfolio:[],detailFilter:'',load:0,loading:false,jiraReady:false};
 let authMode='',accessToken='',editRecord=null,editProduct='',makeType='',noticeTimer;
-let visibleRecords=75;
+let visibleRecords=75,lastFilterProduct='';
 const jiraImports=new Set(),jiraAutoStarted=new Set();
 
 function el(tag,text,cls) {const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;}
@@ -204,7 +204,7 @@ authForm.onsubmit=event=>{
 const workspace=()=>state.workspaces.find(r=>r.id===state.workspace);
 const product=()=>state.products.find(r=>r.id===state.product);
 const isOwner=()=>Boolean(workspace()?.owner);
-const today=()=>{const d=new Date();return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');};
+const today=()=>localDay(new Date());
 const closed=r=>['Closed','Fixed','Done','Shipped','Verified','Pass'].includes(r.status);
 const openIssues=()=>state.records.filter(r=>r.type==='Issues'&&!closed(r));
 const risky=r=>['High','Critical'].includes(r.priority);
@@ -262,7 +262,8 @@ async function loadProductRecords(id,generation){
 }
 async function chooseProduct(id){
  const generation=++state.load;
- state.product=id;state.records=[];visibleRecords=75;state.loading=Boolean(id);
+ state.product=id;state.records=[];state.loading=Boolean(id);
+ if(id!==lastFilterProduct){lastFilterProduct=id;state.detailFilter='';resetRegisterFilters();}
  resetKnowledge();
  resetAiConnections();
  invalidateJira();
@@ -285,10 +286,9 @@ async function refreshRecords(){
  if(state.product===id&&state.load===generation){state.records=rows;render();}
 }
 function navigate(view,filter=''){
- state.view=view;state.detailFilter=filter;visibleRecords=75;
- $('search').value='';
- options($('status-filter'),groups[view]||[],'All statuses');
- $('priority-filter').value='';
+ state.view=view;state.detailFilter=filter;
+ resetRegisterFilters();
+ if(view==='Portfolio')resetPortfolioFilters();
  render();
  if(view==='Product Knowledge')loadKnowledge().catch(e=>notice(err(e),true));
  if(view==='Integrations')loadJiraConnection().catch(e=>notice(err(e),true));
@@ -359,27 +359,118 @@ function renderOverview(){
  }));
  $('due-list').replaceChildren(mini(due.slice(0,5),'No open records with a due date.',r=>miniRow(r,r.type+' · '+dateFormat(r.due),r.due<today()?'Overdue':r.due===today()?'Due today':r.priority)));
 }
-function rows(){
- const view=state.view,q=$('search').value.trim().toLowerCase(),status=$('status-filter').value,priority=$('priority-filter').value;
- const base=view==='Overview'?state.records.slice(0,30):view==='Reminders'?state.records.filter(r=>r.type==='Reminders'||(r.due&&!closed(r))).sort((a,b)=>(a.due||'9999').localeCompare(b.due||'9999')):state.records.filter(r=>r.type===view);
- return base.filter(r=>(!status||r.status===status)&&(!priority||r.priority===priority)&&
-   (state.detailFilter!=='open'||!closed(r))&&(state.detailFilter!=='risk'||(!closed(r)&&risky(r)))&&
-   (state.detailFilter!=='active'||r.status!=='Shipped')&&(state.detailFilter!=='overdue'||(r.due&&r.due<today()&&!closed(r)))&&
-   (!q||[r.title,r.reference,r.owner,r.scope,r.build,r.notes].some(v=>(v||'').toLowerCase().includes(q))));
+const recordText=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
+const jiraStatus=r=>r.jiraStatus||(r.id?.startsWith('jira:')?r.notes?.match(/^Jira status at import: ([^\r\n]+)/)?.[1]:'')||'';
+const recordOrigin=r=>r.id?.startsWith('jira:')?'Jira':'Release Desk';
+const recordValue={
+ title:r=>r.title,owner:r=>r.owner||'Unassigned',status:r=>r.status,priority:r=>r.priority,
+ due:r=>r.due,updated:r=>r.updated,type:r=>r.type,platform:r=>r.platform,
+ scope:r=>r.scope||'No release / scope',reference:r=>r.reference,build:r=>r.build||'No build / environment',
+ origin:recordOrigin,jiraStatus,jiraType:r=>r.jiraType
+};
+const recordFacets=[
+ ['status-filter','All statuses','status'],['priority-filter','All priorities','priority'],
+ ['type-filter','All record types','type'],['owner-filter','All owners','owner'],
+ ['platform-filter','All platforms','platform'],['scope-filter','All releases / scopes','scope'],
+ ['build-filter','All builds / environments','build'],['origin-filter','All sources','origin'],
+ ['jira-status-filter','All Jira statuses','jiraStatus'],['jira-type-filter','All Jira issue types','jiraType']
+];
+const recordFilters=['search',...recordFacets.map(f=>f[0]),'record-state-filter','due-filter','due-from','due-to','updated-from','updated-to','evidence-filter'];
+function resetRegisterFilters(){
+ visibleRecords=75;
+ for(const id of recordFilters)$(id).value='';
+ $('register-sort').value=state.view==='Reminders'?'due':'updated';
+ $('register-direction').value=state.view==='Reminders'?'asc':'desc';
+}
+function recordBase(){
+ if(state.view==='Overview')return state.records;
+ if(state.view==='Reminders')return state.records.filter(r=>r.type==='Reminders'||r.due);
+ return state.records.filter(r=>r.type===state.view);
+}
+function syncRecordFacets(base){
+ for(const [id,label,field] of recordFacets){
+   const select=$(id),selected=select.value;
+   const values=[...new Set(base.map(recordValue[field]).filter(Boolean))].sort(recordText.compare);
+   if(selected&&!values.includes(selected))values.push(selected);
+   const existing=[...select.options].map(option=>option.value);
+   if(existing.length===values.length+1&&values.every((v,i)=>existing[i+1]===v))continue;
+   options(select,values,label);select.value=selected;
+ }
+}
+function filterDay(value){if(!value)return '';const date=new Date(value);return Number.isNaN(date.valueOf())?'':localDay(date);}
+function localDay(date){return [date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('-');}
+function between(value,from,to){return !(from||to)||(Boolean(value)&&(!from||value>=from)&&(!to||value<=to));}
+function dueMatch(r,mode,day,week){
+ if(mode==='overdue')return r.due&&r.due<day&&!closed(r);
+ if(mode==='today')return r.due===day;
+ if(mode==='week')return r.due>=day&&r.due<=week;
+ if(mode==='future')return r.due>day;
+ if(mode==='set')return Boolean(r.due);
+ if(mode==='unset')return !r.due;
+ return true;
+}
+function rows(base=recordBase()){
+ const filters=Object.fromEntries(recordFilters.map(id=>[id,$(id).value]));
+ const words=filters.search.trim().toLowerCase().split(/\s+/).filter(Boolean);
+ const dueFrom=filters['due-from'],dueTo=filters['due-to'];
+ const updatedFrom=filters['updated-from'],updatedTo=filters['updated-to'];
+ const day=today(),next=new Date();next.setDate(next.getDate()+7);
+ const week=localDay(next);
+ const mode=filters['record-state-filter'],evidence=filters['evidence-filter'];
+ const active=recordFacets.filter(([id])=>filters[id]).map(([id,,field])=>[filters[id],recordValue[field]]);
+ const detail=state.detailFilter;
+ const field=$('register-sort').value||'updated',direction=$('register-direction').value==='asc'?1:-1;
+ const compare=recordValue[field];
+ return base.filter(r=>{
+   if(active.some(([value,get])=>get(r)!==value))return false;
+   if((mode==='pending'&&closed(r))||(mode==='completed'&&!closed(r)))return false;
+   if(detail==='open'&&closed(r)||detail==='risk'&&(closed(r)||!risky(r))||
+      detail==='active'&&r.status==='Shipped'||detail==='overdue'&&!dueMatch(r,'overdue',day,week))return false;
+   if(!dueMatch(r,filters['due-filter'],day,week)||!between(r.due,dueFrom,dueTo)||
+      ((updatedFrom||updatedTo)&&!between(filterDay(r.updated),updatedFrom,updatedTo)))return false;
+   if(evidence&&Boolean(r.evidence)!==(evidence==='yes'))return false;
+   if(!words.length)return true;
+   const lookup=[...draftFields.map(name=>r[name]),r.jiraType,jiraStatus(r),recordOrigin(r),recordValue.owner(r)].filter(Boolean).join(' ').toLowerCase();
+   return words.every(word=>lookup.includes(word));
+ }).sort((a,b)=>{
+   const left=compare(a),right=compare(b);
+   if(!left||!right)return left?-1:right?1:recordText.compare(a.id,b.id);
+   const order=field==='priority'?priorities.indexOf(left)-priorities.indexOf(right):recordText.compare(left,right);
+   return direction*order||recordText.compare(a.id,b.id);
+ });
 }
 function renderRows(){
- const filtered=rows();
- $('register-title').textContent=state.view==='Overview'?'Recent activity':state.detailFilter==='overdue'?'Overdue records':state.view;
- $('register-count').textContent=filtered.length+' record'+(filtered.length===1?'':'s')+(state.detailFilter?' in this view':'');
+ const base=recordBase();syncRecordFacets(base);
+ const filtered=rows(base);
+ const used=recordFilters.filter(id=>Boolean($(id).value)).length+(state.detailFilter?1:0);
+ const preset={open:'Open issues',risk:'High-priority open issues',active:'Active releases',overdue:'Overdue records'}[state.detailFilter];
+ $('register-title').textContent=preset||(state.view==='Overview'?'Recent activity':state.view);
+ $('register-count').textContent=filtered.length+' of '+base.length+' records'+(filtered.length>visibleRecords?' · showing '+visibleRecords:'');
+ $('register-filter-total').textContent=used?'('+used+' active)':'';
+ $('clear-register-filters').hidden=!used;
  $('register-more').hidden=filtered.length<=visibleRecords;
+ $('export-register').disabled=!filtered.length;
+ for(const control of document.querySelectorAll('[data-record-sort]')){
+   const sort=control.dataset.recordSort===$('register-sort').value;
+   const style=$('register-direction').value==='asc'?'ascending':'descending';
+   if(sort)control.parentElement.setAttribute('aria-sort',style);
+   else control.parentElement.removeAttribute('aria-sort');
+ }
  const tr=filtered.slice(0,visibleRecords).map(r=>{
    const row=el('tr'),title=el('td'),p=el('td'),s=el('td'),d=el('td',dateFormat(r.due));
    title.append(button(r.title,()=>openRecord(r),'row-link'),el('small',[r.reference,r.scope,state.view==='Overview'||state.view==='Reminders'?r.type:''].filter(Boolean).join(' · ')));
    p.append(tag(r.priority));s.append(tag(r.status));
+   const jira=jiraStatus(r);
+   if(jira&&jira!==r.status)s.append(el('small','Jira: '+jira,'muted'));
    if(r.due&&r.due<today()&&!closed(r))d.append(el('small','Overdue','danger'));
    row.append(title,el('td',r.owner||'Unassigned'),p,s,d);return row;
  });
- if(!tr.length){const r=el('tr'),td=el('td','No records match this view.','empty-row');td.colSpan=5;r.append(td);tr.push(r);}
+ if(!tr.length){
+   const invalid=($('due-from').value&&$('due-to').value&&$('due-from').value>$('due-to').value)||
+     ($('updated-from').value&&$('updated-to').value&&$('updated-from').value>$('updated-to').value);
+   const r=el('tr'),td=el('td',invalid?'The start date must be on or before the end date.':'No records match this view.','empty-row');
+   td.colSpan=5;r.append(td);tr.push(r);
+ }
  $('record-rows').replaceChildren(...tr);
 }
 
@@ -391,10 +482,27 @@ async function loadPortfolio(){
  state.portfolio=result;
  renderPortfolio();
 }
+function resetPortfolioFilters(){
+ $('portfolio-search').value='';
+ $('portfolio-focus').value='';
+ portfolioSort='name';portfolioDirection=1;
+}
+let portfolioSort='name',portfolioDirection=1;
+function portfolioRows(){
+ const filter=$('portfolio-focus').value,query=$('portfolio-search').value.trim().toLowerCase();
+ return state.portfolio.filter(row=>(!filter||row[filter]>0)&&row.name.toLowerCase().includes(query)).sort((a,b)=>{
+   const order=portfolioSort==='name'?recordText.compare(a.name,b.name):a[portfolioSort]-b[portfolioSort];
+   return order*portfolioDirection||recordText.compare(a.name,b.name);
+ });
+}
 function renderPortfolio(){
- const data=state.portfolio;
+ const data=portfolioRows();
+ for(const control of document.querySelectorAll('[data-portfolio-sort]')){
+   if(control.dataset.portfolioSort===portfolioSort)control.parentElement.setAttribute('aria-sort',portfolioDirection===1?'ascending':'descending');
+   else control.parentElement.removeAttribute('aria-sort');
+ }
  const totals=data.reduce((a,x)=>({issues:a.issues+x.issues,releases:a.releases+x.releases,overdue:a.overdue+x.overdue}),{issues:0,releases:0,overdue:0});
- $('portfolio-count').textContent=data.length+' products · '+totals.issues+' open issues · '+totals.releases+' active releases · '+totals.overdue+' overdue';
+ $('portfolio-count').textContent=data.length+' of '+state.portfolio.length+' products · '+totals.issues+' open issues · '+totals.releases+' active releases · '+totals.overdue+' overdue';
  $('portfolio-export').disabled=!data.length;
  const rows=data.map(item=>{
    const row=el('tr'),name=el('td');
@@ -482,12 +590,30 @@ $('empty-action').onclick=()=>openCreate(state.workspace?'product':'workspace');
 $('new-record').onclick=()=>openRecord();
 $('refresh').onclick=()=>busy($('refresh'),async()=>{await loadWorkspaces();notice('Workspace refreshed.');});
 function filterRecords(){visibleRecords=75;renderRows();}
-$('search').oninput=filterRecords;
-$('status-filter').onchange=filterRecords;
-$('priority-filter').onchange=filterRecords;
+for(const id of recordFilters)$(id).addEventListener(id==='search'?'input':'change',filterRecords);
+$('register-sort').onchange=()=>{
+ $('register-direction').value=['updated','priority'].includes($('register-sort').value)?'desc':'asc';
+ filterRecords();
+};
+$('register-direction').onchange=filterRecords;
+$('clear-register-filters').onclick=()=>{
+ for(const id of recordFilters)$(id).value='';
+ state.detailFilter='';
+ filterRecords();
+};
+for(const control of document.querySelectorAll('[data-record-sort]')){
+ control.onclick=()=>{
+   const field=control.dataset.recordSort;
+   if($('register-sort').value===field)$('register-direction').value=$('register-direction').value==='asc'?'desc':'asc';
+   else{
+     $('register-sort').value=field;
+     $('register-direction').value=field==='priority'?'desc':'asc';
+   }
+   filterRecords();
+ };
+}
 $('load-more-records').onclick=()=>{visibleRecords+=75;renderRows();};
-options($('priority-filter'),priorities,'All priorities');
-options($('status-filter'),[],'All statuses');
+resetRegisterFilters();
 $('sign-out').onclick=()=>busy($('sign-out'),async()=>{
  await req('/api/session','DELETE',{});
  local('continue','');
@@ -504,14 +630,24 @@ function csv(value){
  const safe=/^[\s]*[=+\-@]/.test(raw)||/^[\t\r]/.test(raw)?"'"+raw:raw;
  return '"'+safe.replaceAll('"','""')+'"';
 }
+$('portfolio-search').oninput=renderPortfolio;
+$('portfolio-focus').onchange=renderPortfolio;
+for(const control of document.querySelectorAll('[data-portfolio-sort]')){
+ control.onclick=()=>{
+   const field=control.dataset.portfolioSort;
+   if(field===portfolioSort)portfolioDirection*=-1;
+   else{portfolioSort=field;portfolioDirection=field==='name'?1:-1;}
+   renderPortfolio();
+ };
+}
 $('export-register').onclick=()=>{
- const columns=['type','title','reference','owner','priority','status','scope','due','build','source','evidence','notes'];
- download('release-desk-register.csv','\ufeff'+[columns,...rows().map(r=>columns.map(k=>r[k]))].map(row=>row.map(csv).join(',')).join('\r\n'),'text/csv;charset=utf-8');
+ const columns=['type','title','reference','owner','priority','status','platform','scope','due','updated','build','origin','jiraStatus','jiraType','source','evidence','notes'];
+ download('release-desk-register.csv','\ufeff'+[columns,...rows().map(r=>columns.map(k=>k==='jiraStatus'?jiraStatus(r):k==='origin'?recordOrigin(r):r[k]))].map(row=>row.map(csv).join(',')).join('\r\n'),'text/csv;charset=utf-8');
 };
 const icsText=v=>String(v).replaceAll('\\','\\\\').replace(/\r?\n/g,'\\n').replaceAll(',','\\,').replaceAll(';','\\;').replaceAll('\r','');
 $('portfolio-export').onclick=()=>{
  const columns=['name','records','issues','risk','releases','overdue'];
- download('release-desk-portfolio.csv','\ufeff'+[columns,...state.portfolio.map(r=>columns.map(k=>r[k]))].map(row=>row.map(csv).join(',')).join('\r\n'),'text/csv;charset=utf-8');
+ download('release-desk-portfolio.csv','\ufeff'+[columns,...portfolioRows().map(r=>columns.map(k=>r[k]))].map(row=>row.map(csv).join(',')).join('\r\n'),'text/csv;charset=utf-8');
 };
 $('qa-update').onclick=()=>{
  const tests=state.records.filter(r=>r.type==='Test Cases');

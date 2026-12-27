@@ -205,7 +205,7 @@ async function fetchJira(input,{bulk=false,cursor=null}={}) {
   const response=await fetch(config.site+'/rest/api/3/search/jql',{
     method:'POST',redirect:'error',signal:AbortSignal.timeout(12000),
     headers:{Authorization:authorization,Accept:'application/json','Content-Type':'application/json'},
-    body:JSON.stringify({jql:'project = '+config.project+(bulk?' ORDER BY key ASC':' ORDER BY updated DESC'),maxResults:50,...(cursor?{nextPageToken:cursor}:{}),fields:['summary','status','priority','issuetype','duedate']})
+    body:JSON.stringify({jql:'project = '+config.project+(bulk?' ORDER BY key ASC':' ORDER BY updated DESC'),maxResults:50,...(cursor?{nextPageToken:cursor}:{}),fields:['summary','status','priority','issuetype','duedate','assignee']})
   });
   if(!response.ok) fail(response.status===401||response.status===403?'Jira denied access. Verify the token and project permissions.':'Jira could not return the issue list. Check the site and project key.',422);
   const data=await response.json();
@@ -213,7 +213,7 @@ async function fetchJira(input,{bulk=false,cursor=null}={}) {
   const issues = data.issues.map(issue=>({
     key:str(issue.key,50),title:str(issue.fields?.summary,180),status:str(issue.fields?.status?.name,65),
     category:str(issue.fields?.status?.statusCategory?.key,20),priority:str(issue.fields?.priority?.name,40),
-    issueType:str(issue.fields?.issuetype?.name,40),due:str(issue.fields?.duedate,10)
+    issueType:str(issue.fields?.issuetype?.name,40),assignee:str(issue.fields?.assignee?.displayName,100),due:str(issue.fields?.duedate,10)
   })).filter(issue=>issue.key&&issue.title);
   if(!bulk)return issues;
   const next=typeof data.nextPageToken==='string'?data.nextPageToken:null;
@@ -221,10 +221,10 @@ async function fetchJira(input,{bulk=false,cursor=null}={}) {
   return {issues,next:data.isLast===true?null:next};
 }
 function jiraIssueRecord(issue,config){
-  const data=record({type:'Issues',title:issue.title,reference:issue.key,notes:'Jira status at import: '+issue.status,due:issue.due,
+  const data=record({type:'Issues',title:issue.title,reference:issue.key,owner:issue.assignee,notes:'Jira status at import: '+issue.status,due:issue.due,
     source:config.site+'/browse/'+encodeURIComponent(issue.key),status:issue.category==='done'?'Closed':issue.category==='indeterminate'?'In progress':'Open',
     priority:/highest|critical|blocker/i.test(issue.priority)?'Critical':/high/i.test(issue.priority)?'High':/low/i.test(issue.priority)?'Low':'Medium'});
-  return ['jira:'+new URL(config.site).hostname+':'+issue.key,JSON.stringify(data)];
+  return ['jira:'+new URL(config.site).hostname+':'+issue.key,JSON.stringify({...data,jiraStatus:issue.status,jiraType:issue.issueType})];
 }
 function importSummary(row){
   return row?{scanned:row.scanned,complete:Boolean(row.complete),updated:row.updated_at}:null;
@@ -588,6 +588,13 @@ async function api(request,url,env) {
         if(method==='DELETE')change=await db(env,'DELETE FROM desk_records WHERE id=? AND product_id=? AND revision=?',route[3],product.id,revision).run();
         else {
           const data=record(input);
+          if(route[3].startsWith('jira:')){
+            const existing=await db(env,'SELECT payload FROM desk_records WHERE id=? AND product_id=? AND revision=?',route[3],product.id,revision).first();
+            if(!existing)fail('This record changed. Reopen it before saving.',409);
+            const imported=JSON.parse(existing.payload);
+            data.jiraStatus=imported.jiraStatus||imported.notes?.match(/^Jira status at import: ([^\r\n]+)/)?.[1]||'';
+            data.jiraType=imported.jiraType||'';
+          }
           await enforceReleaseGate(env,product.id,data);
           const next=uid(),now=new Date().toISOString();
           const update=db(env,'UPDATE desk_records SET revision=?,payload=?,updated_at=? WHERE id=? AND product_id=? AND revision=?',next,JSON.stringify(data),now,route[3],product.id,revision);

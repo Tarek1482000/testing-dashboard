@@ -23,6 +23,12 @@ Product operations for workspaces with multiple products. Track issues, releases
 - Download CSV for the current register or an ICS calendar with alerts. Import the calendar to activate its alerts. Email drafts are downloaded as EML. This application does not send email on its own.
 - Read the Workflow Playbook for a walkthrough of intake, QA, decision gates, and follow-up.
 
+## Filter and sort records
+
+Record registers search across the current product and use statuses from the actual rows. **More filters** exposes type, owner, platform, scope, build, source, Jira status and issue type, evidence, record state, and due or updated date ranges. The Reminders view includes both reminder records and dated work. Open and completed records can be filtered independently. Sort using the dropdown or a table header. CSV export uses the same filter and sort across all matching pages. The Portfolio also supports searching, filtering by counts, and sorting its columns.
+
+New Jira imports capture the available assignee name, original Jira status, and issue type. Earlier imports continue to use their stored fields, including original status when it was saved in the import note. Rescanning skips existing records.
+
 ## Integrations
 
 - Jira Cloud uses a short, authenticated read request. Connecting Jira starts an import of all accessible issues in the chosen project. The import follows Jira pagination, saves its place between pages, and skips issues already present. The owner can resume an interrupted scan or rescan for newly added issues. The compact optional preview can still import selected recent issues. The workspace owner can save or disconnect an independent Jira account for each product. Tokens are encrypted on the server and used only for requests to the saved Atlassian Cloud origin. Existing imports are deduplicated. The app never writes to Jira.

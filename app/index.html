@@ -51,14 +51,66 @@
    <div class="insights"><section class="card inset"><h2>Release readiness</h2><div id="release-list"></div><button id="qa-update" class="secondary">Download QA update</button></section><section class="card inset"><h2>Due next</h2><div id="due-list"></div></section></div>
   </section>
   <section id="portfolio" class="card" hidden>
-   <div class="register-head"><h2>Product inventory</h2><button id="portfolio-export" class="secondary">Export CSV</button></div>
+   <div class="register-head"><h2>Product inventory</h2><div class="filters">
+    <input type="search" id="portfolio-search" aria-label="Search products" placeholder="Search products">
+    <select id="portfolio-focus" aria-label="Filter products"><option value="">All products</option><option value="issues">With open issues</option><option value="risk">With high-priority issues</option><option value="releases">With active releases</option><option value="overdue">With overdue records</option></select>
+    <button id="portfolio-export" class="secondary">Export CSV</button>
+   </div></div>
    <p class="register-count muted" id="portfolio-count"></p>
-   <div class="scroll"><table><thead><tr><th>Product</th><th>Records</th><th>Open issues</th><th>High priority</th><th>Active releases</th><th>Overdue</th></tr></thead><tbody id="portfolio-rows"></tbody></table></div>
+   <div class="scroll"><table><thead><tr>
+    <th scope="col"><button type="button" data-portfolio-sort="name">Product</button></th>
+    <th scope="col"><button type="button" data-portfolio-sort="records">Records</button></th>
+    <th scope="col"><button type="button" data-portfolio-sort="issues">Open issues</button></th>
+    <th scope="col"><button type="button" data-portfolio-sort="risk">High priority</button></th>
+    <th scope="col"><button type="button" data-portfolio-sort="releases">Active releases</button></th>
+    <th scope="col"><button type="button" data-portfolio-sort="overdue">Overdue</button></th>
+   </tr></thead><tbody id="portfolio-rows"></tbody></table></div>
   </section>
   <section id="register" class="card" hidden>
-   <div class="register-head"><h2 id="register-title">Records</h2><div class="filters"><input type="search" id="search" aria-label="Search records" placeholder="Search records"><select id="status-filter" aria-label="Filter by status"></select><select id="priority-filter" aria-label="Filter by priority"></select><button class="secondary" id="export-register">CSV</button></div></div>
-   <p class="muted register-count" id="register-count"></p>
-   <div class="scroll"><table><thead><tr><th>Record</th><th>Owner</th><th>Priority</th><th>Status</th><th>Due</th></tr></thead><tbody id="record-rows"></tbody></table></div>
+   <div class="register-head"><h2 id="register-title">Records</h2><div class="filters register-primary-filters">
+    <input type="search" id="search" aria-label="Search records" placeholder="Search records">
+    <select id="status-filter" aria-label="Filter by status"></select>
+    <select id="priority-filter" aria-label="Filter by priority"></select>
+    <select id="register-sort" aria-label="Sort by">
+     <option value="updated">Last updated</option><option value="due">Due date</option>
+     <option value="priority">Priority</option><option value="title">Title</option>
+     <option value="owner">Owner</option><option value="status">Status</option>
+     <option value="type">Record type</option><option value="platform">Platform</option>
+     <option value="scope">Release / scope</option><option value="reference">Ticket reference</option>
+     <option value="build">Build / environment</option><option value="origin">Source</option>
+     <option value="jiraStatus">Jira status</option><option value="jiraType">Jira issue type</option>
+    </select>
+    <select id="register-direction" aria-label="Sort direction"><option value="asc">Ascending</option><option value="desc">Descending</option></select>
+    <button type="button" class="secondary" id="export-register">Export CSV</button>
+   </div></div>
+   <details id="register-filters" class="register-filters">
+    <summary>More filters <span id="register-filter-total"></span></summary>
+    <div class="register-filter-grid">
+     <label>Record type<select id="type-filter"></select></label>
+     <label>Owner<select id="owner-filter"></select></label>
+     <label>Platform<select id="platform-filter"></select></label>
+     <label>Release / scope<select id="scope-filter"></select></label>
+     <label>Build / environment<select id="build-filter"></select></label>
+     <label>Source<select id="origin-filter"></select></label>
+     <label>Jira status<select id="jira-status-filter"></select></label>
+     <label>Jira issue type<select id="jira-type-filter"></select></label>
+     <label>Evidence<select id="evidence-filter"><option value="">Any evidence</option><option value="yes">Has evidence link</option><option value="no">No evidence link</option></select></label>
+     <label>Record state<select id="record-state-filter"><option value="">All states</option><option value="pending">Pending follow-up</option><option value="completed">Completed</option></select></label>
+     <label>Due date<select id="due-filter"><option value="">Any due date</option><option value="overdue">Overdue</option><option value="today">Due today</option><option value="week">Next 7 days</option><option value="future">Future</option><option value="set">Has a due date</option><option value="unset">No due date</option></select></label>
+     <label>Due from<input type="date" id="due-from"></label>
+     <label>Due through<input type="date" id="due-to"></label>
+     <label>Updated from<input type="date" id="updated-from"></label>
+     <label>Updated through<input type="date" id="updated-to"></label>
+    </div>
+   </details>
+   <div class="register-summary"><p class="muted" id="register-count" aria-live="polite"></p><button type="button" id="clear-register-filters" class="secondary" hidden>Clear filters</button></div>
+   <div class="scroll"><table><thead><tr>
+    <th scope="col"><button type="button" data-record-sort="title">Record</button></th>
+    <th scope="col"><button type="button" data-record-sort="owner">Owner</button></th>
+    <th scope="col"><button type="button" data-record-sort="priority">Priority</button></th>
+    <th scope="col"><button type="button" data-record-sort="status">Status</button></th>
+    <th scope="col"><button type="button" data-record-sort="due">Due</button></th>
+   </tr></thead><tbody id="record-rows"></tbody></table></div>
    <div id="register-more" class="inset" hidden><button id="load-more-records" type="button" class="secondary">Show more records</button></div>
   </section>
   <section id="knowledge" hidden>

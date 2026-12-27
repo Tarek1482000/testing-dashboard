@@ -91,12 +91,20 @@ try{
  await hit(p+'/jira/preview',{method:'POST',data:jira,status:422});
  globalThis.fetch=async(url,options)=>{
    assert.equal(url,'https://a.atlassian.net/rest/api/3/search/jql');assert.equal(options.redirect,'error');
-   return Response.json({issues:[{key:'QA-50',fields:{summary:'External issue',status:{name:'Done',statusCategory:{key:'done'}},priority:{name:'Medium'}}}]});
+   return Response.json({issues:[{key:'QA-50',fields:{summary:'External issue',status:{name:'Done',statusCategory:{key:'done'}},priority:{name:'Medium'},assignee:{displayName:'Fixture reviewer'},issuetype:{name:'Bug'}}}]});
  };
  const preview=await hit(p+'/jira/preview',{method:'POST',data:jira});
  assert.equal(preview.issues[0].key,'QA-50');
  assert.equal((await hit(p+'/jira/import',{method:'POST',data:{...jira,keys:['QA-50']}})).created,1);
  assert.equal((await hit(p+'/jira/import',{method:'POST',data:{...jira,keys:['QA-50']}})).created,0);
+ const jiraIssue=(await hit(r)).find(item=>item.reference==='QA-50');
+ assert.equal(jiraIssue.owner,'Fixture reviewer');
+ assert.equal(jiraIssue.jiraStatus,'Done');
+ assert.equal(jiraIssue.jiraType,'Bug');
+ await hit(r+'/'+encodeURIComponent(jiraIssue.id),{method:'PUT',data:{...jiraIssue,notes:'Updated notes',jiraStatus:'Incorrect'}});
+ const editedJira=(await hit(r)).find(item=>item.reference==='QA-50');
+ assert.equal(editedJira.jiraStatus,'Done');
+ assert.equal(editedJira.jiraType,'Bug');
  globalThis.fetch=async()=>Response.json({id:'test',email:'verified@example.invalid',email_confirmed_at:'2026-01-01'});
  const verifiedHeaders={Authorization:'Bearer mock'};
  assert.equal((await hit('/api/session',{headers:verifiedHeaders})).user.email,'verified@example.invalid');

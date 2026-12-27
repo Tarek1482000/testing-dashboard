@@ -38,3 +38,14 @@ dialog{background:var(--paper);border:1px solid var(--line);border-radius:14px;p
 #ai-server-details{margin-top:10px}
 #ai-server-details label{margin-top:8px}
 @media(max-width:940px){.ai-setup-steps{grid-template-columns:1fr;gap:7px}}
+.register-primary-filters{justify-content:flex-end}
+.register-filters{padding:0 17px 10px}
+.register-filters summary{width:max-content;cursor:pointer;font-weight:650;color:var(--green);padding:5px 0}
+.register-filter-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px 12px;padding-top:10px}
+.register-summary{padding:2px 17px 11px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+.register-summary p{font-size:14px}
+.register-summary button{min-height:32px;font-size:.85rem;padding:5px 9px}
+#register th button,#portfolio th button{border:0;padding:0;color:inherit;background:transparent;font:inherit;font-weight:inherit}
+#register th[aria-sort=ascending] button::after,#register th[aria-sort=descending] button::after,#portfolio th[aria-sort=ascending] button::after,#portfolio th[aria-sort=descending] button::after{content:" ▲";font-size:.7em;margin-left:4px;color:var(--green)}
+#register th[aria-sort=descending] button::after,#portfolio th[aria-sort=descending] button::after{content:" ▼"}
+@media(max-width:780px){.register-primary-filters{justify-content:flex-start}.register-primary-filters input{width:min(100%,18rem)}}
